@@ -257,7 +257,7 @@ def test_pipeline_apply_wires_depth_controls() -> None:
     cfg = SeaThruConfig(device="cpu", bluewater_protect=1.0, far_desat_strength=0.7,
                        contrast_strength=0.4, chroma_denoise_strength=0, wb_mode="none")
     out, _, dc, recovered = SeaThruPipeline(cfg).apply_with_params(direct, depth, bs, at)
-    expected_rec = recover_scene(dc, depth, at, bluewater_protect=1.0)
+    expected_rec = recover_scene(dc, depth, at, bluewater_protect=1.0, original_linear=direct)
     expected_out = photo_finish(expected_rec, wb_mode="none", depth=depth,
                                 far_desat_strength=0.7, contrast_strength=0.4, chroma_denoise_strength=0)
     assert np.array_equal(recovered, expected_rec)
@@ -273,6 +273,153 @@ def test_sparse_depth_fit_stability() -> None:
 def test_batch_eval_mock_depth() -> None:
     with tempfile.TemporaryDirectory() as directory:
         _check_batch_eval_mock_depth(Path(directory))
+
+
+def test_backscatter_retains_dark_water_channels() -> None:
+    img = np.array([[[0.001, 0.02, 0.04], [0.0, 0.03, 0.05]]], dtype=np.float32)
+    depth = np.full((1, 2), 5, dtype=np.float32)
+    params = BackscatterParams.from_array(np.array([[0, 1, 0, 0], [0.2, 1, 0, 0], [0.15, 1, 0, 0]]))
+    direct, bs = remove_backscatter(img, depth, params)
+    assert np.all(direct[:, :, 1:] >= 0.12 * img[:, :, 1:] - 1e-7)
+    assert np.allclose((img - direct)[:, :, 1] / bs[:, :, 1], (img - direct)[:, :, 2] / bs[:, :, 2])
+    # Zero Red does not block G/B subtraction.
+    assert direct[0, 1, 1] < img[0, 1, 1] * 0.5
+
+
+def test_backscatter_exact_below_subtraction_cap() -> None:
+    from seathru_studio.core_seathru import evaluate_backscatter
+    depth = np.full((4, 5), 3, dtype=np.float32)
+    params = BackscatterParams.from_array(np.array([[0.1, 0.3, 0, 0]] * 3))
+    bs = evaluate_backscatter(depth, params)
+    scene = np.full_like(bs, 0.2)
+    direct, _ = remove_backscatter(scene + bs, depth, params)
+    assert np.allclose(direct, scene, atol=1e-7)
+
+
+def test_backscatter_rising_albedo_fit_is_bounded() -> None:
+    z = np.linspace(1.5, 5, 120)
+    intensity = 0.015 + 0.035 * z
+    params = fit_backscatter({c: (z, intensity) for c in range(3)}, n_restarts=3)
+    for cp in params.channels:
+        assert cp.B_inf < 0.30 and cp.beta_B >= 0.03
+        assert cp.J_prime <= 0.5 * np.median(intensity[z <= np.percentile(z, 20)]) + 1e-6
+
+
+def test_normalized_attenuation_ignores_exposure_and_differentiates_gains() -> None:
+    from seathru_studio.core_seathru import evaluate_attenuation
+    depth = np.linspace(1.5, 9, 256, dtype=np.float32).reshape(16, 16)
+    e = np.array([0.04, 0.08, 0.12]) * np.exp(-depth[:, :, None] * np.array([0.22, 0.10, 0.04]))
+    params = fit_attenuation(e, depth, n_restarts=1)
+    scaled = fit_attenuation(e * 0.5, depth, n_restarts=1)
+    beta = evaluate_attenuation(depth, params)
+    assert np.allclose(beta, evaluate_attenuation(depth, scaled), atol=1e-5)
+    gains = np.exp(beta[-1, -1] * depth[-1, -1])
+    assert 1 < gains[2] < gains[1] < gains[0] < 8
+
+
+def test_post_wb_water_blend_keeps_tropical_blue() -> None:
+    import cv2
+    scene = np.full((20, 30, 3), [0.01, 0.2, 0.3], dtype=np.float32)
+    scene[:, :10] = [0.02, 0.3, 0.2]
+    mask = np.ones((20, 30), dtype=np.float32)
+    mask[:, :10] = 0
+    preview = np.full((20, 30, 3), [12, 100, 190], dtype=np.uint8)
+    kwargs = dict(chroma_denoise_strength=0, water_mask=mask, original_preview_u8=preview)
+    plain = photo_finish(scene, **kwargs)
+    out = photo_finish(scene, bluewater_protect=1, **kwargs)
+    assert np.array_equal(out[:, :10], plain[:, :10])
+    water = out[:, 10:].mean(axis=(0, 1))
+    assert water[2] > water[1] > water[0]
+    assert (cv2.cvtColor(out.astype(np.float32) / 255, cv2.COLOR_RGB2YCrCb)[:, 10:, 2] > 0.5).all()
+
+
+def test_far_suppression_preserves_blue_and_negative_cr() -> None:
+    import cv2
+    from seathru_studio.core_seathru.postprocess import _far_chroma_suppress
+    ycc = np.full((4, 8, 3), [0.5, 0.56, 0.65], dtype=np.float32)
+    ycc[:, :4, 1] = 0.40
+    rgb = cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
+    depth = np.full((4, 8), 9, dtype=np.float32)
+    depth[0] = 1.5
+    result = cv2.cvtColor(_far_chroma_suppress(rgb, depth, 0.8, 0.65), cv2.COLOR_RGB2YCrCb)
+    assert np.allclose(result[:, :, 2], ycc[:, :, 2], atol=3e-4)
+    assert np.allclose(result[:, :4, 1], ycc[:, :4, 1], atol=3e-4)
+    assert result[1:, 4:, 1].mean() < 0.52
+
+
+def test_channel_black_point_clears_haze_with_near_zero_red() -> None:
+    # A dark pedestal plus a neutral bright patch; Red cannot anchor G/B black.
+    scene = np.full((20, 30, 3), [0.0001, 0.08, 0.12], dtype=np.float32)
+    scene[:, 15:] = [0.1, 0.3, 0.4]
+    kwargs = dict(chroma_denoise_strength=0, contrast_strength=0)
+    plain = photo_finish(scene, black_point_pct=0, **kwargs)
+    clean = photo_finish(scene, black_point_pct=0.5, **kwargs)
+    assert np.all(clean[:, :15, 1:].mean(axis=(0, 1)) < plain[:, :15, 1:].mean(axis=(0, 1)) - 10)
+
+
+def test_open_water_mask_respects_subject_edges() -> None:
+    from seathru_studio.core_seathru import compute_open_water_mask
+    original = np.full((32, 48, 3), [0.002, 0.12, 0.24], dtype=np.float32)
+    direct = original * 0.15
+    depth = np.full((32, 48), 9, dtype=np.float32)
+    depth[:2] = 1.5
+    direct[:, 23:25] = original[:, 23:25]  # thin fish silhouette
+    preview = np.full((32, 48, 3), [8, 80, 160], dtype=np.uint8)
+    preview[:, 23:25] = 10
+    mask = compute_open_water_mask(original, direct, depth, guide_rgb=preview)
+    assert mask.dtype == np.float32 and mask.min() >= 0 and mask.max() <= 1
+    assert mask[8:, :16].mean() > 0.9
+    assert mask[:, 23:25].max() == 0 and mask[:2].max() == 0
+
+
+def test_chroma_guidance_keeps_thin_silhouette() -> None:
+    from seathru_studio.core_seathru.postprocess import _chroma_denoise_srgb
+    image = np.full((32, 48, 3), [20, 110, 190], dtype=np.uint8)
+    image[:, 23:25] = [15, 15, 15]
+    clean = _chroma_denoise_srgb(image, 6)
+    assert np.abs(clean[:, 23:25].astype(int) - image[:, 23:25]).max() <= 2
+
+
+def test_red_noise_gate_only_damps_excess_red_gain() -> None:
+    depth = np.full((4, 8), 3, dtype=np.float32)
+    direct = np.full((4, 8, 3), [0.001, 0.05, 0.08], dtype=np.float32)
+    direct[:, :4, 0] = 0.03  # measurable Red is safe
+    params = AttenParams.from_array(np.array([[0.6, 0, 0, 0], [0.2, 0, 0, 0], [0.1, 0, 0, 0]]))
+    plain = recover_scene(direct, depth, params)
+    clean = recover_scene(direct, depth, params, original_linear=direct)
+    assert np.array_equal(clean[:, :4], plain[:, :4])
+    assert np.all(clean[:, 4:, 0] < plain[:, 4:, 0])
+    assert np.array_equal(clean[:, :, 1:], plain[:, :, 1:])
+
+
+def test_pipeline_post_wb_water_and_diagnostics() -> None:
+    from unittest.mock import patch
+    from seathru_studio.config import SeaThruConfig
+    from seathru_studio.core_seathru import compute_open_water_mask, evaluate_attenuation
+    from seathru_studio.core_seathru.pipeline import SeaThruPipeline
+    original = np.full((16, 24, 3), [0.002, 0.12, 0.24], dtype=np.float32)
+    direct = original * 0.15
+    depth = np.full((16, 24), 9, dtype=np.float32)
+    depth[:4] = 1.5
+    preview = np.full((16, 24, 3), [8, 90, 180], dtype=np.uint8)
+    bs = BackscatterParams.from_array(np.zeros((3, 4)))
+    at = AttenParams.from_array(np.array([[0.4, 0, 0, 0], [0.1, 0, 0, 0], [0.05, 0, 0, 0]]))
+    cfg = SeaThruConfig(device="cpu", bluewater_protect=1, chroma_denoise_strength=0,
+                       far_desat_strength=0, wb_mode="none", camera_matrix_weight=0)
+    pipeline = SeaThruPipeline(cfg)
+    fit = (bs, at, {}, original - direct, direct, original, {})
+    with patch("seathru_studio.core_seathru.pipeline.load_linear_image", return_value=original), \
+         patch("seathru_studio.core_seathru.pipeline.load_preview_srgb", return_value=preview), \
+         patch.object(pipeline, "estimate_depth", return_value=depth), \
+         patch.object(pipeline, "fit_parameters", return_value=fit):
+        result = pipeline.process_image_file("synthetic.png")
+    mask = compute_open_water_mask(original, direct, depth, guide_rgb=preview)
+    expected = photo_finish(result.recovered_linear, wb_mode="none", chroma_denoise_strength=0,
+                            water_mask=mask, original_preview_u8=preview, bluewater_protect=1)
+    assert np.array_equal(result.output_rgb, expected)
+    raw_gain = np.exp(evaluate_attenuation(depth, at) * depth[:, :, None])
+    assert np.allclose(result.diagnostics["gain_cap_fraction"], (raw_gain > 0.95 * cfg.max_gain).mean(axis=(0, 1)))
+    assert abs(result.diagnostics["water_mask_mean"] - float(mask.mean())) < 1e-6
 
 
 def load_tests(loader, tests, pattern):

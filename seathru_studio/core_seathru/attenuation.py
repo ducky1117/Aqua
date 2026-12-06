@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.optimize import curve_fit
 
+from .illuminant import guided_filter
+
 
 @dataclass
 class AttenChannelParams:
@@ -89,6 +91,32 @@ def _stratified_sample_indices(
     return np.concatenate(chosen) if chosen else np.arange(min(depth_flat.size, max_samples))
 
 
+def compute_open_water_mask(
+    original_linear: np.ndarray,
+    direct_signal: np.ndarray,
+    depth: np.ndarray,
+    far_desat_start_frac: float = 0.65,
+    guide_rgb: np.ndarray | None = None,
+) -> np.ndarray:
+    """Soft confidence from range, water color and measured backscatter fraction."""
+    original = np.maximum(original_linear.astype(np.float32), 0.0)
+    direct = np.maximum(direct_signal.astype(np.float32), 0.0)
+    ratio = original[:, :, 0] / np.maximum(np.maximum(original[:, :, 1], original[:, :, 2]), 1e-5)
+    low_red = np.clip((0.35 - ratio) / 0.30, 0.0, 1.0)
+    dominance = np.clip(1.0 - direct[:, :, 1:].sum(axis=2) /
+                        np.maximum(original[:, :, 1:].sum(axis=2), 1e-5), 0.0, 1.0)
+    dominance = np.clip((dominance - 0.30) / 0.40, 0.0, 1.0)
+    far = far_depth_weight(depth, max(0.35, far_desat_start_frac - 0.25))
+    mask = far * (low_red ** 2 * (3.0 - 2.0 * low_red)) * (dominance ** 2 * (3.0 - 2.0 * dominance))
+    guide = original if guide_rgb is None else guide_rgb.astype(np.float32)
+    if guide_rgb is not None and guide_rgb.dtype == np.uint8:
+        guide = guide / 255.0
+    luminance = guide @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    refined = guided_filter(luminance, mask, radius=4, eps=1e-5)
+    # Confidence cannot spread onto a foreground silhouette with no water evidence.
+    return np.clip(np.minimum(refined, mask), 0.0, 1.0).astype(np.float32)
+
+
 def fit_attenuation(
     illuminant: np.ndarray,
     depth: np.ndarray,
@@ -96,7 +124,7 @@ def fit_attenuation(
     n_restarts: int = 8,
     seed: int = 42,
 ) -> AttenParams:
-    """Estimate initial beta_D(z) = -log(E_c) / z and fit 2-term exponential per channel."""
+    """Fit relative transmission after removing each channel's scene exposure."""
     rng = np.random.default_rng(seed)
     valid = np.isfinite(depth.reshape(-1)) & np.all(np.isfinite(illuminant.reshape(-1, 3)), axis=1)
     if not np.any(valid):
@@ -111,7 +139,8 @@ def fit_attenuation(
 
     fitted: list[AttenChannelParams] = []
     for c in range(3):
-        e_s = np.clip(e_flat[sample_idx, c].astype(np.float64), 1e-5, 1.0)
+        reference = max(float(np.percentile(e_flat[:, c], 98)), 1e-4)
+        e_s = np.clip(e_flat[sample_idx, c].astype(np.float64) / reference, 1e-4, 1.0)
         beta_est = np.clip(-np.log(e_s) / z_s, 0.0, 6.0)
         # Tiny spans and two-layer scenes cannot identify four exponential terms.
         degenerate = np.unique(z_s).size < 4 or np.ptp(z_s) < 0.02 * max(float(np.median(z_s)), 0.1)
@@ -204,6 +233,12 @@ def recover_scene(
         raise ValueError("z_clip must be finite and positive")
     if not np.isfinite(max_gain) or max_gain < 1.0:
         raise ValueError("max_gain must be finite and at least 1")
+    if max_gain == 1.0:
+        recovered = direct_signal.astype(np.float32, copy=False)
+        if original_linear is not None:
+            s = float(np.clip(strength, 0.0, 1.0))
+            recovered = (1.0 - s) * original_linear + s * recovered
+        return np.maximum(recovered, 0.0).astype(np.float32)
     # Explicit clipping takes precedence over automatic outlier rejection.
     clip = z_clip if z_clip is not None else (float(np.percentile(depth, 95.0)) if auto_z_clip else None)
     z_eff = np.minimum(depth, float(clip)) if clip is not None else depth
@@ -211,12 +246,27 @@ def recover_scene(
     beta = evaluate_attenuation(z_eff, atten_params)
 
     exponent = np.clip(beta * z_eff[:, :, None], 0.0, 15.0)
-    gain = np.minimum(np.exp(exponent), float(max_gain))
+    raw_gain = np.exp(exponent)
+    # Identity below the shoulder preserves exact low-gain physical recovery.
+    knee = max(1.0, 0.75 * max_gain)
+    headroom = max(max_gain - knee, 1e-6)
+    gain = raw_gain
+    shoulder = gain > knee
+    gain[shoulder] = knee + headroom * np.tanh((gain[shoulder] - knee) / headroom)
 
-    bw_open_weight: np.ndarray | None = None
-    bw_water_scale: np.ndarray | None = None
-    if bluewater_protect > 0.0:
+    if original_linear is not None or bluewater_protect > 0.0:
         direct = np.maximum(direct_signal, 0.0)
+        ratio = direct[:, :, 0] / np.maximum(np.maximum(direct[:, :, 1], direct[:, :, 2]), 1e-5)
+        noise = np.clip((0.008 - direct[:, :, 0]) / 0.008, 0.0, 1.0)
+        noise *= np.clip((0.12 - ratio) / 0.12, 0.0, 1.0)
+        noise = noise * noise * (3.0 - 2.0 * noise)
+        if original_linear is None:
+            noise *= far_depth_weight(depth, far_desat_start_frac)
+        noisy = noise > 0.0
+        red_log = np.log(gain[:, :, 0][noisy])
+        mean_log = (red_log + np.log(gain[:, :, 1][noisy]) + np.log(gain[:, :, 2][noisy])) / 3.0
+        gain[:, :, 0][noisy] *= np.exp(-noise[noisy] * np.maximum(red_log - mean_log, 0.0))
+    if bluewater_protect > 0.0:
         color_src = np.maximum(original_linear, 0.0) if original_linear is not None else direct
         # Red with little measurable signal cannot support strong inverse transmission.
         # Measuring ratio on original_linear avoids missing open water when backscatter
@@ -235,20 +285,6 @@ def recover_scene(
         gain[:, :, 0] -= weight * np.maximum(gain[:, :, 0] - red_target, 0.0)
         gain[:, :, 1] -= 0.5 * weight * np.maximum(gain[:, :, 1] - gain[:, :, 2], 0.0)
 
-        if original_linear is not None:
-            # Open infinite water is backscatter-dominated (I ~= B -> D_gb << I_gb).
-            # Smoothly preserve neutral-scaled original water color so backscatter
-            # oversubtraction does not collapse bluewater into dark purple/maroon.
-            orig_gb = color_src[:, :, 1] + color_src[:, :, 2]
-            dir_gb = direct[:, :, 1] + direct[:, :, 2]
-            bs_frac = np.clip(1.0 - dir_gb / np.maximum(orig_gb, 1e-5), 0.0, 1.0)
-            open_mask = np.clip((bs_frac - 0.30) / 0.40, 0.0, 1.0)
-            open_mask = open_mask * open_mask * (3.0 - 2.0 * open_mask)
-            open_far_w = far_depth_weight(depth, max(0.35, far_desat_start_frac - 0.25))
-            bw_open_weight = np.clip(bw_strength * 1.6, 0.0, 0.92) * (open_far_w * low_red * open_mask)[:, :, None]
-            # Equal RGB scalar keeps original ocean cyan-blue hue intact at matched exposure.
-            bw_water_scale = np.minimum(gb_min, np.sqrt(float(max_gain)) * 1.35)[:, :, None]
-
     if near_preserve_z > 0.0:
         # Smooth ramp from 0 at z=0 to 1 at z=near_preserve_z for strobe-lit near objects
         t = np.clip(depth / float(near_preserve_z), 0.0, 1.0)[:, :, None]
@@ -256,10 +292,6 @@ def recover_scene(
         gain = 1.0 + (gain - 1.0) * weight
 
     recovered = direct_signal.astype(np.float32, copy=False) * gain
-    if bw_open_weight is not None and bw_water_scale is not None and original_linear is not None:
-        water_ref = np.maximum(original_linear.astype(np.float32, copy=False), 0.0) * bw_water_scale
-        recovered = (1.0 - bw_open_weight) * recovered + bw_open_weight * water_ref
-
     strength = float(np.clip(strength, 0.0, 1.0))
     if strength < 1.0 and original_linear is not None:
         recovered = (1.0 - strength) * original_linear.astype(np.float32, copy=False) + strength * recovered

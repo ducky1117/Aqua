@@ -1,6 +1,6 @@
 """Core Sea-Thru physical underwater image restoration modules."""
 
-from .attenuation import AttenChannelParams, AttenParams, evaluate_attenuation, fit_attenuation, recover_scene
+from .attenuation import AttenChannelParams, AttenParams, compute_open_water_mask, evaluate_attenuation, fit_attenuation, recover_scene
 from .backscatter import (
     BackscatterChannelParams,
     BackscatterParams,
@@ -27,6 +27,7 @@ __all__ = [
     "fit_attenuation",
     "evaluate_attenuation",
     "recover_scene",
+    "compute_open_water_mask",
     "photo_finish",
     "SeaThruPipeline",
     "SeaThruResult",
