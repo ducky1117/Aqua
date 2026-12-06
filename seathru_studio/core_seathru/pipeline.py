@@ -31,7 +31,7 @@ from .backscatter import (
     sample_dark_pixels,
 )
 from .illuminant import estimate_illuminant
-from .postprocess import photo_finish
+from .postprocess import photo_finish, ToneStats
 
 
 @dataclass
@@ -141,6 +141,7 @@ class SeaThruPipeline:
         bs_params: BackscatterParams,
         atten_params: AttenParams,
         preview_u8: np.ndarray | None = None,
+        tone_stats: ToneStats | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Apply pre-fitted (or interpolated) Sea-Thru params without re-fitting."""
         direct_signal, bs_map = remove_backscatter(
@@ -176,6 +177,7 @@ class SeaThruPipeline:
             water_mask=water_mask,
             original_preview_u8=preview_u8,
             bluewater_protect=self.cfg.bluewater_protect,
+            tone_stats=tone_stats,
         )
         return out_u8, bs_map, direct_signal, recovered
 

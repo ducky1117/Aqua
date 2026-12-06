@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Literal
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
@@ -10,6 +11,53 @@ import numpy as np
 from ..io_layer.image_io import linear_to_srgb
 from .attenuation import far_depth_weight
 from .illuminant import guided_filter
+
+
+@dataclass
+class ToneStats:
+    """Linear-light Gray World scales, luminance pedestal and exposure anchor."""
+
+    wb_scales: np.ndarray
+    bp_y: float
+    p_hi: float
+
+    @staticmethod
+    def interpolate(start: "ToneStats", end: "ToneStats", t: float) -> "ToneStats":
+        t = float(np.clip(t, 0.0, 1.0))
+        return ToneStats((1 - t) * start.wb_scales + t * end.wb_scales,
+                         (1 - t) * start.bp_y + t * end.bp_y,
+                         (1 - t) * start.p_hi + t * end.p_hi)
+
+
+def estimate_tone_stats(recovered_linear: np.ndarray, black_point_pct: float = 0.5,
+                        water_mask: np.ndarray | None = None,
+                        color_matrix: np.ndarray | None = None,
+                        camera_matrix_weight: float = 0.35) -> ToneStats:
+    """Estimate the same Gray World statistics as photo_finish, without rendering."""
+    img = np.maximum(recovered_linear.astype(np.float32, copy=True), 0.0)
+    subject = None
+    if water_mask is not None:
+        if water_mask.shape != img.shape[:2]:
+            raise ValueError("water_mask must match image height and width")
+        candidate = _sample_flat(water_mask) < 0.5
+        if np.count_nonzero(candidate) >= 0.15 * candidate.size:
+            subject = candidate
+    means = []
+    for c in range(3):
+        sample = _sample_flat(img[:, :, c])
+        means.append(max(_trimmed_mean(sample if subject is None else sample[subject]), 1e-6))
+    means = np.array(means, dtype=np.float32)
+    scales = np.clip(float(np.mean(means)) / means, 0.25, 4.0)
+    img *= scales[None, None, :]
+    if color_matrix is not None and camera_matrix_weight > 0:
+        w = float(np.clip(camera_matrix_weight, 0.0, 1.0))
+        mat = (1 - w) * np.eye(3, dtype=np.float32) + w * color_matrix.astype(np.float32)
+        img = np.maximum(np.tensordot(img, mat.T, axes=([2], [0])), 0.0)
+    lum = img @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    sample = _sample_flat(lum)
+    bp = float(np.percentile(sample if subject is None else sample[subject], black_point_pct)) * 0.85 if black_point_pct > 0 else 0.0
+    lum = np.maximum(lum - bp, 0.0)
+    return ToneStats(scales, bp, max(float(np.percentile(_sample_flat(lum), 99.0)), 1e-5))
 
 
 def _soft_contrast(img: np.ndarray, strength: float) -> np.ndarray:
@@ -123,6 +171,7 @@ def photo_finish(
     water_mask: np.ndarray | None = None,
     original_preview_u8: np.ndarray | None = None,
     bluewater_protect: float = 0.0,
+    tone_stats: ToneStats | None = None,
 ) -> np.ndarray:
     """Convert recovered linear float32 scene J_c into display-ready uint8 RGB."""
     img = np.maximum(recovered_linear.astype(np.float32, copy=True), 0.0)
@@ -147,11 +196,13 @@ def photo_finish(
 
     if wb_mode == "gray_world":
         # Trimmed Gray World balancing in linear light
-        means = np.array([max(_trimmed_mean(channel_samples(c)), 1e-6) for c in range(3)], dtype=np.float32)
-        target = float(np.mean(means))
-        scales = target / means
-        # Prevent extreme single-channel runaway (e.g. if Red was near-zero)
-        scales = np.clip(scales, 0.25, 4.0)
+        if tone_stats is None:
+            means = np.array([max(_trimmed_mean(channel_samples(c)), 1e-6) for c in range(3)], dtype=np.float32)
+            target = float(np.mean(means))
+            # Prevent extreme single-channel runaway (e.g. if Red was near-zero)
+            scales = np.clip(target / means, 0.25, 4.0)
+        else:
+            scales = tone_stats.wb_scales
         img *= scales[None, None, :]
 
         # Apply damped camera -> linear sRGB matrix AFTER R/G/B balance is restored
@@ -163,7 +214,8 @@ def photo_finish(
         lum_sample = _sample_flat(lum)
         lum_subj = lum_sample if subject_sample is None else lum_sample[subject_sample]
         if black_point_pct > 0.0:
-            bp_y = float(np.percentile(lum_subj, black_point_pct)) * 0.85
+            bp_y = (float(np.percentile(lum_subj, black_point_pct)) * 0.85
+                    if tone_stats is None else tone_stats.bp_y)
             if bp_y > 0.0:
                 lum_new = np.maximum(lum - bp_y, 0.0)
                 scale_y = np.where(lum > 1e-6, lum_new / np.maximum(lum, 1e-6), 0.0)
@@ -172,7 +224,7 @@ def photo_finish(
                 lum_sample = _sample_flat(lum)
 
         # Exposure normalize using 99th percentile luminance -> 0.88
-        p_hi = max(float(np.percentile(lum_sample, 99.0)), 1e-5)
+        p_hi = max(float(np.percentile(lum_sample, 99.0)) if tone_stats is None else float(tone_stats.p_hi), 1e-5)
         img = img * (0.88 / p_hi)
     elif wb_mode == "percentile":
         for c in range(3):
