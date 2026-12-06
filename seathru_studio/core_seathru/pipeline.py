@@ -15,6 +15,7 @@ import numpy as np
 from ..config import SeaThruConfig
 from ..depth_engine import DepthAnythingV2Estimator, DepthEstimator, calibrate_range_map, render_depth_colormap
 from ..io_layer import (
+    srgb_to_linear,
     get_camera_to_srgb_matrix,
     linear_to_srgb,
     load_linear_image,
@@ -31,7 +32,7 @@ from .backscatter import (
     sample_dark_pixels,
 )
 from .illuminant import estimate_illuminant
-from .postprocess import photo_finish, ToneStats
+from .postprocess import photo_finish, photo_finish_tensor, ToneStats
 
 
 @dataclass
@@ -61,6 +62,7 @@ class SeaThruPipeline:
     ) -> None:
         self.cfg = config or SeaThruConfig()
         self._depth_estimator = depth_estimator
+        self.video_mode = False
 
     @property
     def depth_estimator(self) -> DepthEstimator:
@@ -144,6 +146,9 @@ class SeaThruPipeline:
         tone_stats: ToneStats | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Apply pre-fitted (or interpolated) Sea-Thru params without re-fitting."""
+        if self._use_cuda(tone_stats):
+            return self._apply_tensor(linear_img, depth, bs_params, atten_params,
+                                      preview_u8, tone_stats, device="cuda")
         direct_signal, bs_map = remove_backscatter(
             linear_img, depth, bs_params, min_direct=self.cfg.min_direct_signal
         )
@@ -159,6 +164,7 @@ class SeaThruPipeline:
             strength=self.cfg.strength,
             near_preserve_z=self.cfg.near_preserve_z,
             original_linear=linear_img,
+            enforce_physical_order=self.video_mode,
         )
         water_mask = self._water_mask(linear_img, direct_signal, depth, preview_u8)
         out_u8 = photo_finish(
@@ -180,6 +186,113 @@ class SeaThruPipeline:
             tone_stats=tone_stats,
         )
         return out_u8, bs_map, direct_signal, recovered
+
+    def _use_cuda(self, tone_stats: ToneStats | None) -> bool:
+        if self.cfg.device != "cuda" or tone_stats is None or self.cfg.wb_mode != "gray_world":
+            return False
+        import torch
+        return torch.cuda.is_available()
+
+    def apply_video_frame(self, frame, depth, bs, atten, tone_stats) -> np.ndarray:
+        """Keep full-resolution linearization and pixel arithmetic on the GPU."""
+        if self._use_cuda(tone_stats):
+            return self._apply_tensor(frame, depth, bs, atten, frame, tone_stats,
+                                      device="cuda", input_srgb=True, return_maps=False)[0]
+        linear = srgb_to_linear(frame.astype(np.float32) / 255.0)
+        return self.apply_with_params(linear, depth, bs, atten, preview_u8=frame, tone_stats=tone_stats)[0]
+
+    def _apply_tensor(self, image, depth, bs_params, atten_params, preview_u8,
+                      tone_stats, device="cpu", input_srgb=False, return_maps=True):
+        """Float32 tensor backend; CPU tensors also allow GPU-free parity tests.
+
+        Only the small water classifier and final guided chroma filter use OpenCV.
+        Video returns one uint8 frame, without downloading diagnostic float maps.
+        """
+        import torch
+        import torch.nn.functional as F
+        import cv2
+
+        cfg = self.cfg
+        if not np.isfinite(cfg.max_gain) or cfg.max_gain < 1:
+            raise ValueError("max_gain must be finite and at least 1")
+        tensor = lambda a: torch.as_tensor(np.asarray(a).copy(), dtype=torch.float32, device=device)
+        with torch.inference_mode():
+            img, z = tensor(image), tensor(depth)
+            if input_srgb:
+                x = img / 255.0
+                img = torch.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055).pow(2.4))
+            bc = torch.stack([p.B_inf * (1 - torch.exp(-p.beta_B * z)) for p in bs_params.channels], -1)
+            signal = img.clamp_min(0)
+            capped = torch.minimum(bc, 0.88 * signal)
+            gb = bc[..., 1:]
+            scale = (0.88 * signal[..., 1:] / gb.clamp_min(1e-6)).amin(-1).clamp_max(1)
+            capped[..., 1:] = torch.where((gb > 1e-4).all(-1, keepdim=True), gb * scale[..., None], capped[..., 1:])
+            direct = (signal - capped).clamp_min(cfg.min_direct_signal)
+            clip = cfg.z_clip
+            if clip is None and cfg.auto_z_clip:
+                clip = float(np.percentile(depth, 95))
+            ze = z if clip is None else z.clamp_max(clip)
+            beta = torch.stack([p.a * torch.exp(p.b * ze) + p.c * torch.exp(p.d * ze)
+                                for p in atten_params.channels], -1)
+            if self.video_mode:
+                beta = torch.cummin(beta, dim=-1).values
+            gain = (beta * ze[..., None]).clamp(0, 15).exp()
+            knee = max(1.0, 0.75 * cfg.max_gain)
+            head = max(cfg.max_gain - knee, 1e-6)
+            gain = torch.where(gain > knee, knee + head * torch.tanh((gain - knee) / head), gain)
+
+            def far(start):
+                span = (z.max() - z.min()).clamp_min(1e-6)
+                t = (((z - z.min()) / span - start) / max(1 - start, 1e-6)).clamp(0, 1)
+                return t * t * (3 - 2 * t)
+
+            ratio = direct[..., 0] / direct[..., 1:].amax(-1).clamp_min(1e-5)
+            noise = ((0.008 - direct[..., 0]) / 0.008).clamp(0, 1) * ((0.12 - ratio) / 0.12).clamp(0, 1)
+            noise = noise * noise * (3 - 2 * noise)
+            logs = gain.log()
+            gain[..., 0] *= torch.exp(-noise * (logs[..., 0] - logs.mean(-1)).clamp_min(0))
+            if cfg.bluewater_protect > 0:
+                ratio = signal[..., 0] / signal[..., 1:].amax(-1).clamp_min(1e-5)
+                low = ((0.35 - ratio) / 0.30).clamp(0, 1)
+                weight = cfg.bluewater_protect * far(cfg.far_desat_start_frac) * low * low * (3 - 2 * low)
+                target = torch.minimum(gain[..., 1:].amin(-1), gain[..., 0].clamp_min(1).sqrt())
+                gain[..., 0] -= weight * (gain[..., 0] - target).clamp_min(0)
+                gain[..., 1] -= 0.5 * weight * (gain[..., 1] - gain[..., 2]).clamp_min(0)
+            if cfg.near_preserve_z > 0:
+                t = (z / cfg.near_preserve_z).clamp(0, 1)[..., None]
+                gain = 1 + (gain - 1) * t * t * (3 - 2 * t)
+            # Match the CPU identity-gain shortcut, which bypasses noise/protection.
+            if cfg.max_gain == 1:
+                gain = torch.ones_like(gain)
+            strength = float(np.clip(cfg.strength, 0, 1))
+            recovered = ((1 - strength) * img + strength * direct * gain).clamp_min(0)
+
+            mask = None
+            if cfg.bluewater_protect > 0:
+                h, w = depth.shape
+                if max(h, w) >= 1280:
+                    size = (max(1, w // 2), max(1, h // 2))
+                    def down(a):
+                        # Adaptive pooling differs from OpenCV area resampling at
+                        # fractional ratios. Keep exact parity for odd dimensions.
+                        if h % 2 or w % 2:
+                            return cv2.resize(a.cpu().numpy(), size, interpolation=cv2.INTER_AREA)
+                        return F.interpolate(a.permute(2, 0, 1)[None], size=size[::-1],
+                                             mode="area")[0].permute(1, 2, 0).cpu().numpy()
+                    small_z = cv2.resize(depth, size, interpolation=cv2.INTER_AREA)
+                    small_preview = None if preview_u8 is None else cv2.resize(preview_u8, size, interpolation=cv2.INTER_AREA)
+                    m = compute_open_water_mask(down(img), down(direct), small_z,
+                                                cfg.far_desat_start_frac, small_preview)
+                    m = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
+                    from .attenuation import far_depth_weight
+                    m = np.minimum(m, far_depth_weight(depth, max(0.35, cfg.far_desat_start_frac - 0.25)))
+                else:
+                    m = self._water_mask(img.cpu().numpy(), direct.cpu().numpy(), depth, preview_u8)
+                mask = tensor(m)
+            out = photo_finish_tensor(recovered, cfg, z, mask,
+                                      None if preview_u8 is None else tensor(preview_u8), tone_stats)
+            maps = tuple(a.cpu().numpy() for a in (bc, direct, recovered)) if return_maps else (None, None, None)
+            return (out, *maps)
 
     def _water_mask(
         self, linear_img: np.ndarray, direct_signal: np.ndarray,

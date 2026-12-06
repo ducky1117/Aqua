@@ -78,6 +78,7 @@ class VideoReader:
             "-i",
             str(self.path),
             "-map", "0:v:0", "-an", "-sn", "-dn",
+            "-fps_mode", "passthrough",
             "-f",
             "rawvideo",
             "-pix_fmt",

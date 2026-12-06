@@ -59,10 +59,12 @@ class SeaThruConfig:
 
     # Video pipeline settings
     video_keyframe_interval: int = 12
-    video_ema_alpha: float = 0.15
+    video_ema_alpha: float = 0.08
     video_scene_cut_threshold: float = 0.25
     video_depth_ema_alpha: float = 0.25
-    video_tone_ema_alpha: float = 0.15
+    video_tone_ema_alpha: float = 0.08
+    video_max_gain: float = 4.5
+    video_fit_max_dim: int = 640
     video_depth_scale: float = 0.5
     video_interpolate: bool = True
     video_crf: int = 18
@@ -74,6 +76,8 @@ class SeaThruConfig:
     extra: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if self.video_fit_max_dim < 1 or not 1 <= self.video_max_gain < float("inf"):
+            raise ValueError("video fit dimension must be positive and gain finite and at least 1")
         for name in ("video_depth_ema_alpha", "video_tone_ema_alpha", "video_ema_alpha"):
             if not 0.0 < getattr(self, name) <= 1.0:
                 raise ValueError(f"{name} must be in (0, 1]")
