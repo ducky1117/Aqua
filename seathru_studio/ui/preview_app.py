@@ -15,7 +15,15 @@ Architecture
 
 Parameters are forward compatible: every slider is passed to ``recover_scene`` and/or
 ``photo_finish`` only if that function's signature accepts it (``inspect.signature``),
-so new tuning knobs light up automatically once the core functions grow them.
+so new tuning knobs light up automatically once the core functions grow them. Slider
+defaults are read from the engine's ``SeaThruConfig`` instance, so core default changes
+propagate to the UI without edits here.
+
+Post-WB bluewater wiring is discovered the same way: when the core exposes
+``attenuation.compute_open_water_mask`` and ``photo_finish`` accepts ``water_mask`` /
+``original_preview_u8``, the engine computes the open-water mask lazily per render tier
+(cached on ``(tier, far_desat_start_frac)``) and forwards it together with the tier's
+original sRGB preview, so dragging other sliders never recomputes the mask.
 
 ``create_app`` wraps the engine in a FastAPI app serving a zero-build single-page UI from
 ``seathru_studio/ui/static``.
@@ -65,8 +73,20 @@ DRAFT_MIN_DIM = 320
 
 # Arguments supplied structurally by the engine; never treated as user sliders.
 _STRUCTURAL_ARGS = frozenset(
-    {"direct_signal", "depth", "atten_params", "original_linear", "recovered_linear", "color_matrix"}
+    {
+        "direct_signal",
+        "depth",
+        "atten_params",
+        "original_linear",
+        "recovered_linear",
+        "color_matrix",
+        "water_mask",
+        "original_preview_u8",
+        "guide_rgb",
+    }
 )
+# Bounded per-photo water-mask cache (tiers x distinct far_desat_start_frac values).
+_WATER_MASK_CACHE_MAX = 8
 
 
 # ---------------------------------------------------------------------------
@@ -96,10 +116,10 @@ GROUP_FAR = "Bluewater & Far-Field"
 GROUP_TONE = "Color & Tone"
 
 
-def _cfg_default(name: str, fallback: Any) -> Any:
+def _cfg_default(name: str, fallback: Any, cfg: SeaThruConfig | None = None) -> Any:
     """Default from ``SeaThruConfig`` when the field exists (forward compatible)."""
     try:
-        return getattr(SeaThruConfig(), name)
+        return getattr(cfg if cfg is not None else SeaThruConfig(), name)
     except AttributeError:
         return fallback
 
@@ -138,13 +158,30 @@ PARAM_SPECS: tuple[ParamSpec, ...] = _build_param_specs()
 _SPEC_BY_NAME = {s.name: s for s in PARAM_SPECS}
 
 
-def default_params() -> dict[str, Any]:
-    return {s.name: s.default for s in PARAM_SPECS}
+def default_params(cfg: SeaThruConfig | None = None) -> dict[str, Any]:
+    """Slider defaults; with ``cfg`` the values come from that config instance (clamped)."""
+    if cfg is None:
+        return {s.name: s.default for s in PARAM_SPECS}
+    out: dict[str, Any] = {}
+    for s in PARAM_SPECS:
+        v = _cfg_default(s.name, s.default, cfg)
+        if s.kind == "choice":
+            v = v if s.choices and v in s.choices else s.default
+        elif s.kind == "optional_float" and v is None:
+            pass
+        else:
+            try:
+                f = float(v)
+                v = float(np.clip(f, s.min, s.max)) if np.isfinite(f) else s.default
+            except (TypeError, ValueError):
+                v = s.default
+        out[s.name] = v
+    return out
 
 
-def sanitize_params(raw: dict[str, Any] | None) -> dict[str, Any]:
+def sanitize_params(raw: dict[str, Any] | None, defaults: dict[str, Any] | None = None) -> dict[str, Any]:
     """Merge user params onto defaults, clamping numerics and rejecting unknown keys."""
-    out = default_params()
+    out = dict(defaults) if defaults is not None else default_params()
     if not raw:
         return out
     for name, value in raw.items():
@@ -287,7 +324,13 @@ class CachedPhoto:
     atten_params: AttenParams
     timings_sec: dict[str, float]
     fit_count: int = 1
+    # Original sRGB at full / draft resolution (``preview_u8`` is the preview tier).
+    full_u8: Optional[np.ndarray] = None
+    draft_u8: Optional[np.ndarray] = None
     _jpeg_cache: dict[str, bytes] = field(default_factory=dict)
+    # Open-water masks keyed on (tier, far_desat_start_frac); see PreviewEngine.water_mask_for.
+    _water_masks: "OrderedDict[tuple[str, float], np.ndarray]" = field(default_factory=OrderedDict)
+    water_mask_computes: int = 0
 
     @property
     def full_shape(self) -> tuple[int, int]:
@@ -308,6 +351,14 @@ class CachedPhoto:
         if tier == "draft":
             return self.draft_linear, self.draft_depth, self.draft_direct
         return self.preview_linear, self.preview_depth, self.preview_direct
+
+    def original_u8(self, tier: str) -> np.ndarray:
+        """Original (un-restored) sRGB uint8 at the given tier's resolution."""
+        if tier == "full":
+            return self.full_u8 if self.full_u8 is not None else _resize_to(self.preview_u8, self.full_shape)
+        if tier == "draft":
+            return self.draft_u8 if self.draft_u8 is not None else _resize_to(self.preview_u8, self.draft_shape)
+        return self.preview_u8
 
 
 def _resize_to(img: np.ndarray, hw: tuple[int, int]) -> np.ndarray:
@@ -360,6 +411,7 @@ class PreviewEngine:
     ) -> None:
         self.media_dirs = [Path(d) for d in (media_dirs or default_media_dirs())]
         self.cfg = config or SeaThruConfig()
+        self.defaults = default_params(self.cfg)
         self.pipeline = SeaThruPipeline(self.cfg, depth_estimator=depth_estimator)
         self.preview_max_dim = int(preview_max_dim)
         self.output_dir = Path(output_dir) if output_dir is not None else Path.cwd() / "outputs"
@@ -381,6 +433,14 @@ class PreviewEngine:
         self._finish_fn = _postprocess_mod.photo_finish
         self.recover_args = _accepted_kwargs(self._recover_fn)
         self.finish_args = _accepted_kwargs(self._finish_fn)
+        self._water_mask_fn = getattr(_attenuation_mod, "compute_open_water_mask", None)
+        self.water_mask_args = _accepted_kwargs(self._water_mask_fn) if callable(self._water_mask_fn) else set()
+        # Water mask is only worth computing when photo_finish can consume it.
+        self.water_mask_enabled = callable(self._water_mask_fn) and "water_mask" in self.finish_args
+
+    def sanitize(self, raw: dict[str, Any] | None) -> dict[str, Any]:
+        """``sanitize_params`` using this engine's config-derived defaults."""
+        return sanitize_params(raw, self.defaults)
 
     def param_targets(self, name: str) -> list[str]:
         targets = []
@@ -395,6 +455,7 @@ class PreviewEngine:
         for s in PARAM_SPECS:
             d = asdict(s)
             d["choices"] = list(s.choices) if s.choices else None
+            d["default"] = self.defaults.get(s.name, s.default)
             d["targets"] = self.param_targets(s.name)
             d["supported"] = bool(d["targets"])
             params.append(d)
@@ -405,12 +466,14 @@ class PreviewEngine:
         return {
             "params": params,
             "groups": groups,
-            "defaults": default_params(),
+            "defaults": dict(self.defaults),
             "supported": [p["name"] for p in params if p["supported"]],
             "unsupported": [p["name"] for p in params if not p["supported"]],
             "recover_scene_args": sorted(self.recover_args),
             "photo_finish_args": sorted(self.finish_args),
             "photo_finish_accepts_depth": "depth" in self.finish_args,
+            "open_water_mask": self.water_mask_enabled,
+            "photo_finish_accepts_original_preview": "original_preview_u8" in self.finish_args,
             "wb_modes": list(WB_MODES),
             "preview_max_dim": self.preview_max_dim,
             "render_tiers": list(RENDER_TIERS),
@@ -491,13 +554,14 @@ class PreviewEngine:
         p_linear = _resize_to(linear, hw)
         p_depth = _resize_to(depth.astype(np.float32, copy=False), hw)
         p_direct = _resize_to(direct.astype(np.float32, copy=False), hw)
+        p_u8 = _resize_to(preview_u8, hw)
         entry = CachedPhoto(
             info=info,
             full_linear=linear,
             full_depth=depth.astype(np.float32, copy=False),
             full_direct=direct.astype(np.float32, copy=False),
             preview_linear=p_linear,
-            preview_u8=_resize_to(preview_u8, hw),
+            preview_u8=p_u8,
             preview_depth=p_depth,
             preview_direct=p_direct,
             draft_linear=_resize_to(p_linear, draft_hw),
@@ -507,6 +571,8 @@ class PreviewEngine:
             bs_params=bs_params,
             atten_params=atten_params,
             timings_sec=timings,
+            full_u8=preview_u8,
+            draft_u8=_resize_to(p_u8, draft_hw),
         )
         timings["downscale"] = time.perf_counter() - t0
         return entry
@@ -519,7 +585,7 @@ class PreviewEngine:
     # -- rendering ----------------------------------------------------------
 
     def build_kwargs(self, params: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-        p = sanitize_params(params)
+        p = self.sanitize(params)
         rk: dict[str, Any] = {}
         fk: dict[str, Any] = {}
         for name, value in p.items():
@@ -534,9 +600,37 @@ class PreviewEngine:
                 fk[extra] = getattr(self.cfg, extra)
         return rk, fk
 
+    def water_mask_for(self, entry: CachedPhoto, tier: str, far_desat_start_frac: float) -> Optional[np.ndarray]:
+        """Open-water mask for ``tier``; cached on ``(tier, far_desat_start_frac)``.
+
+        Returns ``None`` when the core has no ``compute_open_water_mask`` (pre-merge) or
+        ``photo_finish`` cannot consume it.
+        """
+        if not self.water_mask_enabled:
+            return None
+        key = (tier, round(float(far_desat_start_frac), 4))
+        cache = entry._water_masks
+        hit = cache.get(key)
+        if hit is not None:
+            cache.move_to_end(key)
+            return hit
+        linear, depth, direct = entry.arrays(tier)
+        kw: dict[str, Any] = {}
+        if "far_desat_start_frac" in self.water_mask_args:
+            kw["far_desat_start_frac"] = key[1]
+        if "guide_rgb" in self.water_mask_args:
+            kw["guide_rgb"] = entry.original_u8(tier)
+        mask = np.asarray(self._water_mask_fn(linear, direct, depth, **kw), dtype=np.float32)
+        entry.water_mask_computes += 1
+        cache[key] = mask
+        while len(cache) > _WATER_MASK_CACHE_MAX:
+            cache.popitem(last=False)
+        return mask
+
     def render_array(self, entry: CachedPhoto, params: dict[str, Any] | None, tier: str = "preview") -> np.ndarray:
         linear, depth, direct = entry.arrays(tier)
-        rk, fk = self.build_kwargs(params or {})
+        clean = self.sanitize(params or {})
+        rk, fk = self.build_kwargs(clean)
         if "original_linear" in self.recover_args:
             rk["original_linear"] = linear
         recovered = self._recover_fn(direct, depth, entry.atten_params, **rk)
@@ -544,6 +638,11 @@ class PreviewEngine:
             fk["color_matrix"] = entry.color_matrix
         if "depth" in self.finish_args:
             fk["depth"] = depth
+        if "original_preview_u8" in self.finish_args:
+            fk["original_preview_u8"] = entry.original_u8(tier)
+        if self.water_mask_enabled:
+            frac = clean.get("far_desat_start_frac", self.defaults.get("far_desat_start_frac", 0.65))
+            fk["water_mask"] = self.water_mask_for(entry, tier, frac)
         return self._finish_fn(recovered, **fk)
 
     def render_jpeg(
@@ -573,7 +672,7 @@ class PreviewEngine:
     def save_full_res(self, photo_id: str, params: dict[str, Any] | None) -> dict[str, Any]:
         entry = self.get_entry(photo_id)
         t0 = time.perf_counter()
-        clean = sanitize_params(params)
+        clean = self.sanitize(params)
         out = self.render_array(entry, clean, tier="full")
         out_path = self.output_dir / f"{entry.info.path.stem}_preview_tuned.jpg"
         save_image(out_path, out, quality=95)
@@ -640,7 +739,7 @@ class PreviewEngine:
 
     def save_preset(self, name: str, params: dict[str, Any] | None) -> dict[str, Any]:
         safe = sanitize_preset_name(name)
-        clean = sanitize_params(params)
+        clean = self.sanitize(params)
         doc = {"app": "aqua-preview", "version": 1, "name": safe, "saved_at": _now_iso(), "params": clean}
         self.preset_dir.mkdir(parents=True, exist_ok=True)
         path = self.preset_dir / f"{safe}.json"
@@ -654,7 +753,7 @@ class PreviewEngine:
             raise KeyError(safe)
         doc = json.loads(path.read_text(encoding="utf-8"))
         raw = doc.get("params", doc) if isinstance(doc, dict) else {}
-        return {"name": safe, "path": str(path), "params": sanitize_params(raw)}
+        return {"name": safe, "path": str(path), "params": self.sanitize(raw)}
 
 
 def _now_iso() -> str:
@@ -782,7 +881,7 @@ def create_app(
     @app.post("/api/params/sanitize")
     def sanitize(body: dict = Body(...)) -> dict[str, Any]:
         raw = body.get("params", body) if isinstance(body, dict) else {}
-        return {"params": sanitize_params(raw if isinstance(raw, dict) else {})}
+        return {"params": engine.sanitize(raw if isinstance(raw, dict) else {})}
 
     @app.exception_handler(KeyError)
     def _key_error(_request, exc: KeyError):  # pragma: no cover - defensive
