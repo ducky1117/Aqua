@@ -61,6 +61,12 @@ class SeaThruConfig:
     video_keyframe_interval: int = 12
     video_ema_alpha: float = 0.15
     video_scene_cut_threshold: float = 0.25
+    video_depth_ema_alpha: float = 0.25
+    video_tone_ema_alpha: float = 0.15
+    video_depth_scale: float = 0.5
+    video_interpolate: bool = True
+    video_crf: int = 18
+    video_preset: str = "medium"
 
     # Runtime settings
     device: Literal["auto", "cuda", "cpu"] = "auto"
@@ -68,6 +74,13 @@ class SeaThruConfig:
     extra: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        for name in ("video_depth_ema_alpha", "video_tone_ema_alpha", "video_ema_alpha"):
+            if not 0.0 < getattr(self, name) <= 1.0:
+                raise ValueError(f"{name} must be in (0, 1]")
+        if not 0.0 < self.video_depth_scale <= 1.0:
+            raise ValueError("video_depth_scale must be in (0, 1]")
+        if self.video_keyframe_interval < 1 or not 0 <= self.video_crf <= 51:
+            raise ValueError("video interval must be positive and CRF must be in [0, 51]")
         for name in ("bluewater_protect", "far_desat_strength", "far_desat_start_frac", "contrast_strength"):
             if not 0.0 <= getattr(self, name) <= 1.0:
                 raise ValueError(f"{name} must be in [0, 1]")
