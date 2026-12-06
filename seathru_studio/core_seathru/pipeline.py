@@ -150,6 +150,9 @@ class SeaThruPipeline:
             atten_params,
             max_gain=self.cfg.max_gain,
             z_clip=self.cfg.z_clip,
+            auto_z_clip=self.cfg.auto_z_clip,
+            bluewater_protect=self.cfg.bluewater_protect,
+            far_desat_start_frac=self.cfg.far_desat_start_frac,
             strength=self.cfg.strength,
             near_preserve_z=self.cfg.near_preserve_z,
             original_linear=linear_img,
@@ -163,6 +166,10 @@ class SeaThruPipeline:
             highlight_rolloff=self.cfg.highlight_rolloff,
             chroma_denoise_strength=self.cfg.chroma_denoise_strength,
             gamma=self.cfg.gamma,
+            depth=depth,
+            far_desat_strength=self.cfg.far_desat_strength,
+            far_desat_start_frac=self.cfg.far_desat_start_frac,
+            contrast_strength=self.cfg.contrast_strength,
         )
         return out_u8, bs_map, direct_signal, recovered
 
@@ -201,6 +208,9 @@ class SeaThruPipeline:
             atten_params,
             max_gain=self.cfg.max_gain,
             z_clip=self.cfg.z_clip,
+            auto_z_clip=self.cfg.auto_z_clip,
+            bluewater_protect=self.cfg.bluewater_protect,
+            far_desat_start_frac=self.cfg.far_desat_start_frac,
             strength=self.cfg.strength,
             near_preserve_z=self.cfg.near_preserve_z,
             original_linear=linear_img,
@@ -216,6 +226,10 @@ class SeaThruPipeline:
             highlight_rolloff=self.cfg.highlight_rolloff,
             chroma_denoise_strength=self.cfg.chroma_denoise_strength,
             gamma=self.cfg.gamma,
+            depth=depth,
+            far_desat_strength=self.cfg.far_desat_strength,
+            far_desat_start_frac=self.cfg.far_desat_start_frac,
+            contrast_strength=self.cfg.contrast_strength,
         )
         timings["recover_and_post"] = time.perf_counter() - t0
 

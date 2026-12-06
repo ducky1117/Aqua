@@ -70,7 +70,10 @@ def sample_dark_pixels(
     """
     rng = np.random.default_rng(seed)
     z_flat = depth.reshape(-1)
-    z_min, z_max = float(z_flat.min()), float(z_flat.max())
+    finite_z = z_flat[np.isfinite(z_flat)]
+    if finite_z.size == 0:
+        raise ValueError("Dark pixel sampling requires finite depths")
+    z_min, z_max = float(finite_z.min()), float(finite_z.max())
     edges = np.linspace(z_min, z_max, n_bins + 1)
 
     result: dict[int, tuple[np.ndarray, np.ndarray]] = {}
@@ -82,12 +85,13 @@ def sample_dark_pixels(
         for b in range(n_bins):
             lo, hi = edges[b], edges[b + 1]
             mask = (z_flat >= lo) & (z_flat <= hi if b == n_bins - 1 else z_flat < hi)
-            idx = np.nonzero(mask)[0]
+            idx = np.nonzero(mask & np.isfinite(ch_flat) & (z_flat >= 0.0))[0]
             if idx.size == 0:
                 continue
 
             vals = ch_flat[idx]
-            k = max(1, int(np.ceil(idx.size * pct)))
+            # Several samples keep a single dead/noisy pixel from defining a bin.
+            k = min(idx.size, max(4, int(np.ceil(idx.size * np.clip(pct, 0.0, 1.0)))))
             if k < idx.size:
                 dark_rel = np.argpartition(vals, k - 1)[:k]
             else:
@@ -98,7 +102,11 @@ def sample_dark_pixels(
                 dark_idx = rng.choice(dark_idx, size=max_per_bin, replace=False)
 
             z_list.append(z_flat[dark_idx])
-            i_list.append(ch_flat[dark_idx])
+            dark_vals = ch_flat[dark_idx]
+            if dark_vals.size >= 4:
+                lo_q, hi_q = np.percentile(dark_vals, [10.0, 90.0])
+                dark_vals = np.clip(dark_vals, lo_q, hi_q)
+            i_list.append(dark_vals)
 
         if z_list:
             result[c] = (
@@ -106,7 +114,7 @@ def sample_dark_pixels(
                 np.concatenate(i_list).astype(np.float64),
             )
         else:
-            result[c] = (z_flat[:100].astype(np.float64), ch_flat[:100].astype(np.float64))
+            raise ValueError(f"No finite dark samples for channel {c}")
 
     return result
 
@@ -124,11 +132,19 @@ def fit_backscatter(
     fitted: list[BackscatterChannelParams] = []
     for c in range(3):
         z_pts, i_pts = dark_pts[c]
+        valid = np.isfinite(z_pts) & np.isfinite(i_pts) & (z_pts >= 0.0)
+        z_pts, i_pts = np.asarray(z_pts)[valid], np.asarray(i_pts)[valid]
+        if z_pts.size == 0:
+            raise ValueError(f"No finite backscatter samples for channel {c}")
+        i_pts = np.clip(i_pts, 0.0, 1.0)
+        degenerate = np.unique(z_pts).size < 4 or np.ptp(z_pts) < 0.02 * max(float(np.median(z_pts)), 0.1)
         i_max = max(float(np.percentile(i_pts, 98)), 1e-4)
         best_popt: np.ndarray | None = None
         best_loss = float("inf")
 
         for trial in range(max(1, n_restarts)):
+            if degenerate:
+                break
             if trial == 0:
                 p0 = np.array([min(i_max, 0.5), 0.3, min(i_max * 0.2, 0.1), 0.5])
             else:
@@ -149,6 +165,8 @@ def fit_backscatter(
                     p0=p0,
                     bounds=(lower, upper),
                     maxfev=4000,
+                    loss="soft_l1",
+                    f_scale=0.01,
                 )
                 pred = _backscatter_fit_model(z_pts, *popt)
                 loss = float(np.mean((pred - i_pts) ** 2))
@@ -159,7 +177,9 @@ def fit_backscatter(
                 continue
 
         if best_popt is None:
-            best_popt = np.array([float(np.median(i_pts)), 0.2, 0.0, 0.5])
+            # No range leverage: treat brightness as residual scene reflectance
+            # rather than subtracting an unconstrained water veil.
+            best_popt = np.array([0.0, 0.0, float(np.median(i_pts)), 0.0])
             best_loss = float(
                 np.mean((_backscatter_fit_model(z_pts, *best_popt) - i_pts) ** 2)
             )

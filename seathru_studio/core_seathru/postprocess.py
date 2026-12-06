@@ -8,6 +8,31 @@ import cv2
 import numpy as np
 
 from ..io_layer.image_io import linear_to_srgb
+from .attenuation import far_depth_weight
+
+
+def _soft_contrast(img: np.ndarray, strength: float) -> np.ndarray:
+    """Monotone S-curve with fixed black/white endpoints and protected extremes."""
+    x = np.clip(img, 0.0, 1.0)
+    # Derivative is >= 0.5 at strength=1, so no tone reversals or clipping.
+    return x + float(np.clip(strength, 0.0, 1.0)) * x * (1.0 - x) * (x - 0.5)
+
+
+def _far_chroma_suppress(srgb: np.ndarray, depth: np.ndarray, strength: float, start: float) -> np.ndarray:
+    """Attenuate distant chroma and positive red residuals at fixed Y luminance."""
+    if depth.shape != srgb.shape[:2]:
+        raise ValueError("depth must match image height and width")
+    weight = (float(np.clip(strength, 0.0, 1.0)) * far_depth_weight(depth, start))[:, :, None]
+    ycc = cv2.cvtColor(srgb.astype(np.float32), cv2.COLOR_RGB2YCrCb)
+    chroma = ycc[:, :, 1:] - 0.5
+    # Reduce both chroma noise axes; further damp positive Cr (red/magenta)
+    # while leaving negative Cr ocean cyan direction intact.
+    chroma *= 1.0 - weight
+    chroma[:, :, 0] *= 1.0 - weight[:, :, 0] * (chroma[:, :, 0] > 0.0)
+    ycc[:, :, 1:] = chroma + 0.5
+    cleaned = np.clip(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB), 0.0, 1.0)
+    # Avoid even color-conversion roundoff on unprotected foreground pixels.
+    return np.where(weight > 0.0, cleaned, srgb)
 
 
 def _trimmed_mean(channel: np.ndarray, low_pct: float = 5.0, high_pct: float = 95.0) -> float:
@@ -59,6 +84,10 @@ def photo_finish(
     highlight_rolloff: float = 0.95,
     chroma_denoise_strength: float = 6.0,
     gamma: float = 2.2,
+    depth: np.ndarray | None = None,
+    far_desat_strength: float = 0.0,
+    far_desat_start_frac: float = 0.65,
+    contrast_strength: float = 0.0,
 ) -> np.ndarray:
     """Convert recovered linear float32 scene J_c into display-ready uint8 RGB."""
     img = np.maximum(recovered_linear.astype(np.float32, copy=True), 0.0)
@@ -106,6 +135,10 @@ def photo_finish(
 
     img = _apply_highlight_rolloff(img, knee=highlight_rolloff)
     srgb = linear_to_srgb(img, gamma=gamma)
+    if contrast_strength > 0.0:
+        srgb = _soft_contrast(srgb, contrast_strength)
+    if depth is not None and far_desat_strength > 0.0:
+        srgb = _far_chroma_suppress(srgb, depth, far_desat_strength, far_desat_start_frac)
     out_u8 = np.clip(srgb * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
 
     if chroma_denoise_strength > 0.0:

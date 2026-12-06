@@ -41,6 +41,8 @@ class SeaThruConfig:
     z_clip: Optional[float] = None
     strength: float = 1.0
     near_preserve_z: float = 0.0
+    auto_z_clip: bool = False  # Cap gain range at the 95th depth percentile
+    bluewater_protect: float = 0.35
 
     # Stage 5: Photo finish (post-processing)
     wb_mode: Literal["gray_world", "percentile", "none"] = "gray_world"
@@ -51,6 +53,9 @@ class SeaThruConfig:
     chroma_denoise_strength: float = 6.0
     highlight_rolloff: float = 0.95
     gamma: float = 2.2
+    far_desat_strength: float = 0.25
+    far_desat_start_frac: float = 0.65
+    contrast_strength: float = 0.20
 
     # Video pipeline settings
     video_keyframe_interval: int = 12
@@ -61,3 +66,10 @@ class SeaThruConfig:
     device: Literal["auto", "cuda", "cpu"] = "auto"
     seed: int = 42
     extra: dict = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for name in ("bluewater_protect", "far_desat_strength", "far_desat_start_frac", "contrast_strength"):
+            if not 0.0 <= getattr(self, name) <= 1.0:
+                raise ValueError(f"{name} must be in [0, 1]")
+        if self.z_clip is not None and (not 0.0 < self.z_clip < float("inf")):
+            raise ValueError("z_clip must be finite and positive")
