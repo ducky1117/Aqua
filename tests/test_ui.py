@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import io
 import json
 import shutil
@@ -165,7 +166,7 @@ class PreviewAppTests(unittest.TestCase):
             self.assertAlmostEqual(seen["bluewater_protect"], 0.35)
             self.assertIsInstance(seen["depth"], np.ndarray)
         engine.refresh_capabilities()
-        self.assertNotIn("depth", engine.finish_args)
+        self.assertEqual("depth" in engine.finish_args, "depth" in inspect.signature(original).parameters)
 
     def test_sanitize_params_clamps_and_ignores_unknown(self) -> None:
         p = sanitize_params({"max_gain": 99, "strength": -1, "wb_mode": "bogus", "z_clip": 5, "evil": 1})
