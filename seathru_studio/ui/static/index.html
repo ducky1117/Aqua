@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aqua Sea-Thru Studio</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo" aria-hidden="true"></span>Aqua <small>Sea-Thru Studio</small></div>
+    <label class="field photo-field">
+      <span class="sr-only">Photo</span>
+      <select id="photoSelect" title="Select photo"><option value="">Loading photos…</option></select>
+    </label>
+    <span id="statusBadge" class="badge idle" role="status" aria-live="polite">idle</span>
+    <div class="toolbar">
+      <button id="refitBtn" class="btn" title="Re-run depth + backscatter/attenuation fitting">Refit Depth/Physics</button>
+      <button id="depthToggle" class="btn toggle" aria-pressed="false" title="Show the depth map instead of the restored image">Depth Map</button>
+      <button id="zoomToggle" class="btn toggle" aria-pressed="false" title="Toggle fit / 100% zoom">Fit</button>
+      <button id="saveFullBtn" class="btn primary" title="Render at full resolution to outputs/">Save Full-Res</button>
+      <div class="preset-group">
+        <select id="presetSelect" title="Load a preset from outputs/presets"><option value="">Presets…</option></select>
+        <button id="presetSaveBtn" class="btn" title="Save current sliders to outputs/presets">Save</button>
+        <button id="presetExportBtn" class="btn" title="Download preset JSON">Export</button>
+        <label class="btn" title="Upload preset JSON">Import<input id="presetImport" type="file" accept="application/json,.json" hidden></label>
+      </div>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="viewer">
+      <div id="viewport" class="viewport fit" tabindex="0" aria-label="Before/after comparison. Use left and right arrow keys to move the divider.">
+        <div id="stage" class="stage">
+          <img id="beforeImg" class="layer before" alt="Original" draggable="false">
+          <img id="afterImg" class="layer after" alt="Sea-Thru restored" draggable="false">
+          <div id="divider" class="divider" role="slider" aria-label="Curtain position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+            <div class="handle"><span>&#x2039;</span><span>&#x203A;</span></div>
+          </div>
+          <span class="corner left">Original</span>
+          <span id="afterLabel" class="corner right">Sea-Thru</span>
+        </div>
+        <div id="emptyState" class="empty">Select a photo to begin.</div>
+        <div id="busyOverlay" class="busy" hidden><div class="spinner"></div><div id="busyText">Fitting depth &amp; physics…</div></div>
+      </div>
+      <div id="toast" class="toast" hidden></div>
+    </section>
+
+    <aside class="panel">
+      <div id="sliderGroups"></div>
+      <div class="panel-actions">
+        <button id="resetBtn" class="btn">Reset to Defaults</button>
+      </div>
+      <section class="card telemetry">
+        <h3>Fitted physics</h3>
+        <table>
+          <thead><tr><th></th><th>B&#8734;</th><th>&beta;B</th><th>atten RMSE</th></tr></thead>
+          <tbody id="telemetryBody"><tr><td colspan="4" class="muted">No photo loaded</td></tr></tbody>
+        </table>
+        <dl class="stats">
+          <dt>Render</dt><dd id="renderMs">–</dd>
+          <dt>Preview</dt><dd id="previewSize">–</dd>
+          <dt>Full res</dt><dd id="fullSize">–</dd>
+          <dt>Fit time</dt><dd id="fitTime">–</dd>
+          <dt>Depth</dt><dd id="depthRange">–</dd>
+        </dl>
+      </section>
+    </aside>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>
