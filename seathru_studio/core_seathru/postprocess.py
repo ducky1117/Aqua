@@ -32,7 +32,8 @@ class ToneStats:
 def estimate_tone_stats(recovered_linear: np.ndarray, black_point_pct: float = 0.5,
                         water_mask: np.ndarray | None = None,
                         color_matrix: np.ndarray | None = None,
-                        camera_matrix_weight: float = 0.35) -> ToneStats:
+                        camera_matrix_weight: float = 0.35,
+                        wb_scale_limits: tuple[float, float] = (0.25, 4.0)) -> ToneStats:
     """Estimate the same Gray World statistics as photo_finish, without rendering."""
     img = np.maximum(recovered_linear.astype(np.float32, copy=True), 0.0)
     subject = None
@@ -47,7 +48,7 @@ def estimate_tone_stats(recovered_linear: np.ndarray, black_point_pct: float = 0
         sample = _sample_flat(img[:, :, c])
         means.append(max(_trimmed_mean(sample if subject is None else sample[subject]), 1e-6))
     means = np.array(means, dtype=np.float32)
-    scales = np.clip(float(np.mean(means)) / means, 0.25, 4.0)
+    scales = np.clip(float(np.mean(means)) / means, *wb_scale_limits)
     img *= scales[None, None, :]
     if color_matrix is not None and camera_matrix_weight > 0:
         w = float(np.clip(camera_matrix_weight, 0.0, 1.0))
@@ -255,3 +256,50 @@ def photo_finish(
         out_u8 = _chroma_denoise_srgb(out_u8, strength=chroma_denoise_strength)
 
     return out_u8
+
+
+def photo_finish_tensor(recovered, cfg, depth, water_mask, preview, tone_stats):
+    """Video Gray World finish on the input tensor's device using cached tone stats.
+
+    Quantization and the OpenCV guided chroma filter are shared with the NumPy
+    backend, avoiding a second implementation of its boundary/color conventions.
+    """
+    import torch
+
+    img = recovered.clamp_min(0) * torch.as_tensor(tone_stats.wb_scales, dtype=torch.float32, device=recovered.device)
+    lum = 0.2126 * img[..., 0] + 0.7152 * img[..., 1] + 0.0722 * img[..., 2]
+    if cfg.black_point_pct > 0 and tone_stats.bp_y > 0:
+        new_lum = (lum - tone_stats.bp_y).clamp_min(0)
+        img = img * torch.where(lum > 1e-6, new_lum / lum.clamp_min(1e-6), 0)[..., None]
+    img = img * (0.88 / max(float(tone_stats.p_hi), 1e-5))
+    knee = cfg.highlight_rolloff
+    if 0 < knee < 1:
+        excess = (img - knee).clamp_min(0)
+        img = torch.where(img > knee, knee + (1 - knee) * excess / (excess + 1 - knee), img)
+    img = img.clamp(0, 1)
+    if abs(cfg.gamma - 2.2) < 1e-3:
+        srgb = torch.where(img <= 0.0031308, 12.92 * img,
+                           1.055 * img.clamp_min(1e-12).pow(1 / 2.4) - 0.055)
+    else:
+        srgb = img.pow(1 / cfg.gamma)
+    if cfg.contrast_strength > 0:
+        y = 0.2126 * srgb[..., 0] + 0.7152 * srgb[..., 1] + 0.0722 * srgb[..., 2]
+        x = y.clamp(0, 1)
+        curved = x + 1.8 * float(np.clip(cfg.contrast_strength, 0, 1)) * x * (1 - x) * (x - 0.5)
+        srgb = (srgb * (curved / y.clamp_min(1e-5))[..., None]).clamp(0, 1)
+    if cfg.far_desat_strength > 0:
+        span = (depth.max() - depth.min()).clamp_min(1e-6)
+        start = cfg.far_desat_start_frac
+        t = (((depth - depth.min()) / span - start) / max(1 - start, 1e-6)).clamp(0, 1)
+        weight = cfg.far_desat_strength * t * t * (3 - 2 * t)
+        y = 0.299 * srgb[..., 0] + 0.587 * srgb[..., 1] + 0.114 * srgb[..., 2]
+        delta = (0.713 * (srgb[..., 0] - y)).clamp_min(0) * weight
+        srgb = srgb.clone()
+        srgb[..., 0] -= 1.403 * delta
+        srgb[..., 1] += 0.714 * delta
+        srgb = srgb.clamp(0, 1)
+    if water_mask is not None and preview is not None and cfg.bluewater_protect > 0:
+        w = (cfg.bluewater_protect * water_mask).clamp(0, 0.90)[..., None]
+        srgb = (1 - w) * srgb + w * (preview / 255.0)
+    out = (srgb * 255 + 0.5).clamp(0, 255).to(torch.uint8).cpu().numpy()
+    return _chroma_denoise_srgb(out, cfg.chroma_denoise_strength)

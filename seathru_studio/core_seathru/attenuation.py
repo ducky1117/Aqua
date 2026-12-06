@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+import cv2
 from scipy.optimize import curve_fit
 
 from .illuminant import guided_filter
@@ -98,7 +99,17 @@ def compute_open_water_mask(
     far_desat_start_frac: float = 0.65,
     guide_rgb: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Soft confidence from range, water color and measured backscatter fraction."""
+    """Range/color confidence for both veiled and smooth sunlit open water."""
+    h, w = depth.shape
+    if max(h, w) >= 1280:
+        size = (max(1, w // 2), max(1, h // 2))
+        small = lambda a: cv2.resize(a, size, interpolation=cv2.INTER_AREA)
+        mask = compute_open_water_mask(small(original_linear), small(direct_signal),
+                                       small(depth), far_desat_start_frac,
+                                       None if guide_rgb is None else small(guide_rgb))
+        mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
+        # Never bleed the half-resolution confidence across a near silhouette.
+        return np.minimum(mask, far_depth_weight(depth, max(0.35, far_desat_start_frac - 0.25)))
     original = np.maximum(original_linear.astype(np.float32), 0.0)
     direct = np.maximum(direct_signal.astype(np.float32), 0.0)
     ratio = original[:, :, 0] / np.maximum(np.maximum(original[:, :, 1], original[:, :, 2]), 1e-5)
@@ -112,6 +123,10 @@ def compute_open_water_mask(
     if guide_rgb is not None and guide_rgb.dtype == np.uint8:
         guide = guide / 255.0
     luminance = guide @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    texture = np.abs(luminance - cv2.boxFilter(luminance, -1, (15, 15), borderType=cv2.BORDER_REFLECT))
+    cool = np.clip((0.55 - ratio) / 0.20, 0.0, 1.0)
+    smooth = np.clip((0.035 - texture) / 0.020, 0.0, 1.0)
+    mask = np.maximum(mask, far * cool * smooth)
     refined = guided_filter(luminance, mask, radius=4, eps=1e-5)
     # Confidence cannot spread onto a foreground silhouette with no water evidence.
     return np.clip(np.minimum(refined, mask), 0.0, 1.0).astype(np.float32)
@@ -211,6 +226,11 @@ def evaluate_attenuation(depth: np.ndarray, params: AttenParams) -> np.ndarray:
     return out
 
 
+def physical_attenuation_envelope(beta: np.ndarray) -> np.ndarray:
+    """Video-only ocean envelope, valid at every depth including interpolated fits."""
+    return np.minimum.accumulate(beta, axis=-1)
+
+
 def recover_scene(
     direct_signal: np.ndarray,
     depth: np.ndarray,
@@ -223,6 +243,7 @@ def recover_scene(
     bluewater_protect: float = 0.0,
     far_desat_start_frac: float = 0.65,
     auto_z_clip: bool = False,
+    enforce_physical_order: bool = False,
 ) -> np.ndarray:
     """Recover unattenuated scene J_c = D_c * min(exp(beta_D(z) * z), max_gain).
 
@@ -244,6 +265,8 @@ def recover_scene(
     z_eff = np.minimum(depth, float(clip)) if clip is not None else depth
     z_eff = z_eff.astype(np.float32, copy=False)
     beta = evaluate_attenuation(z_eff, atten_params)
+    if enforce_physical_order:
+        beta = physical_attenuation_envelope(beta)
 
     exponent = np.clip(beta * z_eff[:, :, None], 0.0, 15.0)
     raw_gain = np.exp(exponent)

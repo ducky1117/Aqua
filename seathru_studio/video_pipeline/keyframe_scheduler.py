@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 from itertools import islice
 from pathlib import Path
+from dataclasses import replace
 import time
 
 import cv2
@@ -26,8 +27,10 @@ class VideoSeaThruProcessor:
 
     def __init__(self, config: SeaThruConfig | None = None,
                  depth_estimator: DepthEstimator | None = None) -> None:
-        self.cfg = config or SeaThruConfig()
+        cfg = config or SeaThruConfig()
+        self.cfg = replace(cfg, max_gain=min(cfg.max_gain, cfg.video_max_gain))
         self.pipeline = SeaThruPipeline(self.cfg, depth_estimator=depth_estimator)
+        self.pipeline.video_mode = True
         self.temporal = TemporalParamFilter(self.cfg.video_ema_alpha, self.cfg.video_scene_cut_threshold)
         self.depth_temporal = DepthTemporalSmoother(self.cfg.video_depth_ema_alpha)
         self.tone_temporal = ToneTemporalFilter(self.cfg.video_tone_ema_alpha)
@@ -42,6 +45,12 @@ class VideoSeaThruProcessor:
         return cv2.resize(depth, (w, h), interpolation=cv2.INTER_LINEAR) if depth.shape != (h, w) else depth
 
     def _fit(self, frame: np.ndarray, depth: np.ndarray, cut: bool):
+        h, w = frame.shape[:2]
+        scale = min(1.0, self.cfg.video_fit_max_dim / max(h, w))
+        if scale < 1.0:
+            size = (max(1, round(w * scale)), max(1, round(h * scale)))
+            frame = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+            depth = cv2.resize(depth, size, interpolation=cv2.INTER_AREA)
         linear = srgb_to_linear(frame.astype(np.float32) / 255.0)
         raw_bs, raw_atten, *_ = self.pipeline.fit_parameters(linear, depth)
         bs, atten = self.temporal.smooth(raw_bs, raw_atten, reset_on_cut=cut)
@@ -49,7 +58,8 @@ class VideoSeaThruProcessor:
         _, _, direct, recovered = self.pipeline.apply_with_params(linear, depth, bs, atten, preview_u8=frame)
         mask = self.pipeline._water_mask(linear, direct, depth, frame)
         tone = self.tone_temporal.smooth(estimate_tone_stats(
-            recovered, black_point_pct=self.cfg.black_point_pct, water_mask=mask), reset_on_cut=cut)
+            recovered, black_point_pct=self.cfg.black_point_pct, water_mask=mask,
+            wb_scale_limits=(0.55, 2.2)), reset_on_cut=cut)
         return bs, atten, tone
 
     def process_video(self, input_path: str | Path, output_path: str | Path,
@@ -83,9 +93,7 @@ class VideoSeaThruProcessor:
                             t = i / len(pending)
                             bs, at = self.temporal.interpolate(bs0, at0, end[0], end[1], t)
                             tone = ToneStats.interpolate(tone0, end[2], t)
-                        linear = srgb_to_linear(frame.astype(np.float32) / 255.0)
-                        out, *_ = self.pipeline.apply_with_params(
-                            linear, depth, bs, at, preview_u8=frame, tone_stats=tone)
+                        out = self.pipeline.apply_video_frame(frame, depth, bs, at, tone)
                         writer.write(out)
                         processed += 1
                         now = time.perf_counter()
@@ -95,7 +103,7 @@ class VideoSeaThruProcessor:
                             elapsed = now - started
                             progress = f"{processed}/{total} ({100 * processed / total:.1f}%)" if total else f"{processed}/?"
                             eta = f"{(total - processed) / max(fps, 1e-9):.0f}s" if total else "?"
-                            print(f"[video] {progress} | {fps:.1f} fps | elapsed {elapsed:.0f}s | ETA {eta}")
+                            print(f"[video] {progress} | {fps:.1f} fps | elapsed {elapsed:.0f}s | ETA {eta}", flush=True)
                     pending.clear()
 
                 frames = reader.frames()
@@ -125,5 +133,5 @@ class VideoSeaThruProcessor:
         elapsed = time.perf_counter() - started
         self.last_stats = dict(frames_processed=processed, total_sec=elapsed,
                                avg_fps=processed / max(elapsed, 1e-9), keyframe_fits=fits, scene_cuts=cuts)
-        print(f"[video] done: {processed} frames | {elapsed:.2f}s | {self.last_stats['avg_fps']:.2f} fps | {fits} fits | {cuts} cuts")
+        print(f"[video] done: {processed} frames | {elapsed:.2f}s | {self.last_stats['avg_fps']:.2f} fps | {fits} fits | {cuts} cuts", flush=True)
         return processed

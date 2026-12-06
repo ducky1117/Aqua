@@ -75,15 +75,16 @@ def main() -> None:
     p_vid.add_argument("input", type=Path, help="Input video path")
     p_vid.add_argument("-o", "--output", type=Path, required=True, help="Output restored video path")
     p_vid.add_argument("--keyframe-interval", type=int, default=12, help="Frames between refits")
-    p_vid.add_argument("--ema-alpha", type=float, default=0.15, help="EMA smoothing factor")
+    p_vid.add_argument("--ema-alpha", type=float, default=0.08, help="EMA smoothing factor")
     p_vid.add_argument("--max-frames", type=int, default=None, help="Limit frames (for quick test)")
     p_vid.add_argument("--depth-ema", type=float, default=0.25, help="Depth EMA weight (1 disables smoothing)")
-    p_vid.add_argument("--tone-ema", type=float, default=0.15, help="Tone-stat EMA weight (1 disables smoothing)")
+    p_vid.add_argument("--tone-ema", type=float, default=0.08, help="Tone-stat EMA weight (1 disables smoothing)")
     p_vid.add_argument("--depth-scale", type=float, default=0.5, help="Depth inference resolution scale")
     p_vid.add_argument("--crf", type=int, default=18, help="H.264 quality, 0..51")
     p_vid.add_argument("--preset", default="medium", choices=["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"])
     p_vid.add_argument("--no-interpolate", action="store_true", help="Hold endpoint parameters between keyframes")
     _add_common_args(p_vid)
+    p_vid.set_defaults(max_gain=4.5, bluewater_protect=0.65, chroma_denoise=4.0)
 
     args = parser.parse_args()
 

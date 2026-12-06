@@ -14,8 +14,10 @@ from unittest.mock import patch
 import numpy as np
 
 from seathru_studio.config import SeaThruConfig
-from seathru_studio.core_seathru.attenuation import AttenParams
+from seathru_studio.core_seathru.attenuation import (AttenParams, compute_open_water_mask,
+    evaluate_attenuation, physical_attenuation_envelope, recover_scene)
 from seathru_studio.core_seathru.backscatter import BackscatterParams
+from seathru_studio.core_seathru.pipeline import SeaThruPipeline
 from seathru_studio.core_seathru.postprocess import ToneStats, estimate_tone_stats, photo_finish
 from seathru_studio.depth_engine import DepthEstimator
 from seathru_studio.io_layer import srgb_to_linear
@@ -42,6 +44,111 @@ class MockDepth(DepthEstimator):
 
 
 class TemporalTests(unittest.TestCase):
+    def test_video_envelope_prevents_crossing_curves_at_every_depth(self):
+        atten = AttenParams.from_array(np.array([[0.5, -0.5, 0.02, 0],
+                                                [0.2, -0.01, 0, 0],
+                                                [0.1, 0, 0.15, -0.2]]))
+        z = np.linspace(1.5, 9, 512, dtype=np.float32)[None]
+        beta = evaluate_attenuation(z, atten)
+        self.assertTrue(np.any(beta[..., 1] > beta[..., 0]))
+        self.assertTrue(np.any(beta[..., 2] > beta[..., 1]))
+        safe = physical_attenuation_envelope(beta)
+        self.assertTrue(np.all(np.diff(safe, axis=-1) <= 0))
+        direct = np.full((*z.shape, 3), 0.1, np.float32)
+        out = recover_scene(direct, z, atten, max_gain=4.5, enforce_physical_order=True)
+        self.assertTrue(np.all(np.diff(out, axis=-1) <= 1e-7))
+        self.assertLessEqual(float(out.max()), 0.45)
+
+    def test_sunlit_water_requires_depth_cool_hue_and_smooth_texture(self):
+        h, w = 96, 160
+        image = np.full((h, w, 3), [0.03, 0.35, 0.5], np.float32)
+        depth = np.full((h, w), 9, np.float32)
+        depth[:, :32] = 1.5
+        image[:, 64:96] = [0.5, 0.35, 0.3]  # Warm, smooth foreground material.
+        texture = (np.indices((h, 32)).sum(0) % 2).astype(np.float32)
+        image[:, 128:] = (0.1 + 0.8 * texture[..., None]) * [0.1, 0.7, 1]
+        mask = compute_open_water_mask(image, image * 0.99, depth)
+        self.assertGreater(float(mask[20:76, 40:56].mean()), 0.9)
+        self.assertLess(float(mask[:, :24].max()), 0.01)
+        self.assertLess(float(mask[:, 72:88].max()), 0.01)
+        self.assertLess(float(mask[20:76, 136:152].mean()), 0.05)
+
+    def test_tensor_backend_matches_numpy_without_cuda(self):
+        import torch
+        rng = np.random.default_rng(31)
+        preview = rng.integers(0, 256, (48, 64, 3), dtype=np.uint8)
+        linear = srgb_to_linear(preview.astype(np.float32) / 255)
+        z = np.broadcast_to(np.linspace(1.5, 9, 64, dtype=np.float32), (48, 64)).copy()
+        bs = BackscatterParams.from_array(np.array([[0.03, 0.3, 0, 0], [0.09, 0.2, 0, 0], [0.12, 0.15, 0, 0]]))
+        atten = AttenParams.from_array(np.array([[0.12, -0.03, 0, 0], [0.2, -0.2, 0, 0], [0.1, -0.05, 0, 0]]))
+        tone = ToneStats(np.array([1.8, 0.9, 0.7], np.float32), 0.015, 0.65)
+        for overrides in ({}, dict(max_gain=1), dict(z_clip=4, strength=0.7, near_preserve_z=3),
+                          dict(auto_z_clip=True, gamma=1.8, highlight_rolloff=0, black_point_pct=0),
+                          dict(bluewater_protect=0, chroma_denoise_strength=0, contrast_strength=0, far_desat_strength=0)):
+            cfg = SeaThruConfig(device='cpu', **overrides)
+            pipe = SeaThruPipeline(cfg)
+            pipe.video_mode = True
+            expected = pipe.apply_with_params(linear, z, bs, atten, preview, tone)
+            actual = pipe._apply_tensor(preview, z, bs, atten, preview, tone,
+                                        device=torch.device('cpu'), input_srgb=True)
+            self.assertLessEqual(int(np.abs(expected[0].astype(int) - actual[0].astype(int)).max()), 2)
+            for a, b in zip(expected[1:], actual[1:]):
+                np.testing.assert_allclose(a, b, atol=2e-6, rtol=2e-5)
+        with patch('torch.cuda.is_available', return_value=False):
+            pipe = SeaThruPipeline(SeaThruConfig(device='cuda'))
+            self.assertFalse(pipe._use_cuda(tone))
+
+    def test_video_fit_is_bounded_and_wb_stats_are_consistent(self):
+        proc = VideoSeaThruProcessor(SeaThruConfig(device='cpu'), MockDepth())
+        frame = np.full((720, 1280, 3), [8, 100, 160], np.uint8)
+        z = np.broadcast_to(np.linspace(1.5, 9, 1280, dtype=np.float32), (720, 1280)).copy()
+        bs = BackscatterParams.from_array(np.tile([0.01, 0.1, 0, 0], (3, 1)))
+        atten = AttenParams.from_array(np.tile([0.05, 0, 0, 0], (3, 1)))
+        shapes = []
+        def fit(image, depth):
+            shapes.append((image.shape, depth.shape))
+            return bs, atten, None, None, None, None, {}
+        proc.pipeline.fit_parameters = fit
+        _, _, tone = proc._fit(frame, z, False)
+        self.assertEqual(shapes, [((360, 640, 3), (360, 640))])
+        self.assertTrue(np.all((tone.wb_scales >= 0.55) & (tone.wb_scales <= 2.2)))
+        self.assertEqual(proc.cfg.max_gain, 4.5)
+        self.assertEqual(SeaThruConfig().max_gain, 8.0)
+
+    def test_tensor_half_resolution_water_mask_matches_numpy(self):
+        h, w = 80, 1280
+        preview = np.full((h, w, 3), [12, 150, 195], np.uint8)
+        preview[:, :320] = [100, 115, 120]
+        preview[:, 600:680] = [0, 3, 6]  # Exercise low-signal Red protection.
+        linear = srgb_to_linear(preview.astype(np.float32) / 255)
+        z = np.full((h, w), 9, np.float32)
+        z[:, :320] = 1.5
+        bs = BackscatterParams.from_array(np.tile([0.02, 0.1, 0, 0], (3, 1)))
+        at = AttenParams.from_array(np.array([[0.5, -0.02, 0, 0], [0.1, 0, 0, 0], [0.2, -0.1, 0, 0]]))
+        pipe = SeaThruPipeline(SeaThruConfig(device='cpu', bluewater_protect=0.65))
+        pipe.video_mode = True
+        tone = ToneStats(np.array([2.2, 1, 0.7], np.float32), 0.001, 0.5)
+        expected = pipe.apply_with_params(linear, z, bs, at, preview, tone)[0]
+        actual = pipe._apply_tensor(preview, z, bs, at, preview, tone,
+                                    input_srgb=True, return_maps=False)
+        self.assertEqual(actual[1:], (None, None, None))
+        self.assertLessEqual(int(np.abs(expected.astype(int) - actual[0].astype(int)).max()), 2)
+
+    def test_video_cuda_dispatch_and_cpu_fallback(self):
+        pipe = SeaThruPipeline(SeaThruConfig(device='cuda'))
+        frame = np.full((16, 24, 3), 80, np.uint8)
+        z = np.full((16, 24), 3, np.float32)
+        bs, at = params(0.01)
+        tone = ToneStats(np.ones(3, np.float32), 0, 0.5)
+        with patch('torch.cuda.is_available', return_value=True), patch.object(pipe, '_apply_tensor', return_value=(frame, None, None, None)) as backend:
+            np.testing.assert_array_equal(pipe.apply_video_frame(frame, z, bs, at, tone), frame)
+            self.assertTrue(backend.call_args.kwargs['input_srgb'])
+            self.assertFalse(backend.call_args.kwargs['return_maps'])
+        with patch('torch.cuda.is_available', return_value=False):
+            fallback = pipe.apply_video_frame(frame, z, bs, at, tone)
+        cpu = SeaThruPipeline(SeaThruConfig(device='cpu'))
+        np.testing.assert_array_equal(fallback, cpu.apply_video_frame(frame, z, bs, at, tone))
+
     def test_param_interpolation_monotonic_and_cut_reset(self):
         filt = TemporalParamFilter(alpha=0.5)
         start = filt.smooth(*params(0.1))
@@ -202,6 +309,31 @@ class SchedulerTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')
 class FFmpegTests(unittest.TestCase):
+    def test_stream_copy_nonzero_start_has_exact_frames_and_no_frozen_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base, offset = Path(tmp) / 'base.mp4', Path(tmp) / 'offset.mp4'
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
+                            'testsrc2=size=96x64:rate=30', '-f', 'lavfi', '-i',
+                            'anullsrc=r=48000:cl=stereo', '-t', '0.8', '-c:v',
+                            'libx264', '-c:a', 'aac', str(base)], check=True, capture_output=True)
+            # Preserve audio at zero while the copied video begins at +0.55 s.
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-itsoffset', '0.55',
+                            '-i', str(base), '-i', str(base), '-map', '0:v:0',
+                            '-map', '1:a:0', '-c', 'copy', str(offset)], check=True, capture_output=True)
+            meta = json.loads(subprocess.run(['ffprobe', '-v', 'error', '-show_streams',
+                                               '-of', 'json', str(offset)], check=True,
+                                              capture_output=True, text=True).stdout)
+            stream = next(s for s in meta['streams'] if s['codec_type'] == 'video')
+            self.assertGreater(float(stream['start_time']), 0.5)
+            with VideoReader(base) as reader:
+                expected = list(reader.frames())
+            with VideoReader(offset) as reader:
+                actual = list(reader.frames())
+            self.assertEqual(len(actual), int(stream['nb_frames']))
+            self.assertEqual(len(actual), len(expected))
+            self.assertFalse(np.array_equal(actual[0], actual[1]))
+            np.testing.assert_array_equal(actual, expected)
+
     def test_trim_audio_bt709_and_readable_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             source, output = Path(tmp) / 'source.mp4', Path(tmp) / 'output.mp4'
