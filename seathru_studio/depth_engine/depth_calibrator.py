@@ -22,7 +22,18 @@ def calibrate_range_map(
     physical distance so that near objects map to z_min and far regions map to z_max.
     """
     pred = raw_pred.astype(np.float32, copy=True)
-    lo, hi = np.percentile(pred, [p_low, p_high])
+    if not 0.0 < z_min < z_max:
+        raise ValueError("Range limits must satisfy 0 < z_min < z_max")
+    if not 0.0 <= p_low < p_high <= 100.0:
+        raise ValueError("Depth percentiles must satisfy 0 <= low < high <= 100")
+    finite = np.isfinite(pred)
+    if not np.any(finite):
+        raise ValueError("Depth calibration requires finite predictions")
+    pred[~finite] = np.median(pred[finite])
+    lo, hi = np.percentile(pred[finite], [p_low, p_high])
+    # Near-constant model output is uncertainty, not evidence of a far plane.
+    if float(hi - lo) <= 1e-6 * max(float(np.max(np.abs(pred))), 1.0):
+        return np.full_like(pred, (z_min + z_max) * 0.5)
     span = max(float(hi - lo), 1e-6)
     norm = np.clip((pred - lo) / span, 0.0, 1.0)
 

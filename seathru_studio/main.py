@@ -17,6 +17,11 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--n-bins", type=int, default=10, help="Depth bins for dark pixel sampling (default: 10)")
     p.add_argument("--max-gain", type=float, default=8.0, help="Max attenuation gain cap (default: 8.0)")
     p.add_argument("--z-clip", type=float, default=None, help="Optional max distance clamp for gain")
+    p.add_argument("--auto-z-clip", action="store_true", help="Cap gain range at 95th depth percentile unless --z-clip is set")
+    p.add_argument("--bluewater-protect", type=float, default=0.35)
+    p.add_argument("--far-desat", type=float, default=0.25)
+    p.add_argument("--far-desat-start-frac", type=float, default=0.65)
+    p.add_argument("--contrast", type=float, default=0.20)
     p.add_argument("--strength", type=float, default=1.0, help="Restoration blend strength 0..1 (default: 1.0)")
     p.add_argument("--near-preserve-z", type=float, default=0.0, help="Near strobe protection ramp distance (m)")
     p.add_argument("--wb-mode", choices=["gray_world", "percentile", "none"], default="gray_world")
@@ -33,6 +38,11 @@ def _config_from_args(args: argparse.Namespace) -> SeaThruConfig:
         n_bins=args.n_bins,
         max_gain=args.max_gain,
         z_clip=args.z_clip,
+        auto_z_clip=args.auto_z_clip,
+        bluewater_protect=args.bluewater_protect,
+        far_desat_strength=args.far_desat,
+        far_desat_start_frac=args.far_desat_start_frac,
+        contrast_strength=args.contrast,
         strength=args.strength,
         near_preserve_z=args.near_preserve_z,
         wb_mode=args.wb_mode,

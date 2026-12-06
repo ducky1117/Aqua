@@ -48,6 +48,21 @@ def _double_exp(z: np.ndarray, a: float, b: float, c: float, d: float) -> np.nda
     return a * np.exp(b * z) + c * np.exp(d * z)
 
 
+def far_depth_weight(depth: np.ndarray, start_frac: float = 0.65) -> np.ndarray:
+    """Smooth range weight without spatial blur across reef/water boundaries.
+
+    A constant range map contains no evidence of a far field, so gets zero weight.
+    """
+    z = np.asarray(depth, dtype=np.float32)
+    span = float(np.max(z) - np.min(z))
+    if span <= 1e-6:
+        return np.zeros_like(z)
+    start = float(np.clip(start_frac, 0.0, 1.0))
+    frac = (z - float(np.min(z))) / span
+    t = np.clip((frac - start) / max(1.0 - start, 1e-6), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
 def _stratified_sample_indices(
     depth_flat: np.ndarray,
     max_samples: int,
@@ -83,7 +98,11 @@ def fit_attenuation(
 ) -> AttenParams:
     """Estimate initial beta_D(z) = -log(E_c) / z and fit 2-term exponential per channel."""
     rng = np.random.default_rng(seed)
-    z_flat = np.maximum(depth.reshape(-1), 0.1).astype(np.float64)
+    valid = np.isfinite(depth.reshape(-1)) & np.all(np.isfinite(illuminant.reshape(-1, 3)), axis=1)
+    if not np.any(valid):
+        raise ValueError("Attenuation fitting requires finite depth and illuminant samples")
+    z_flat = np.maximum(depth.reshape(-1)[valid], 0.1).astype(np.float64)
+    e_flat = illuminant.reshape(-1, 3)[valid]
     sample_idx = _stratified_sample_indices(z_flat, max_samples=max_samples, seed=seed)
     z_s = z_flat[sample_idx]
 
@@ -92,13 +111,17 @@ def fit_attenuation(
 
     fitted: list[AttenChannelParams] = []
     for c in range(3):
-        e_s = np.clip(illuminant[:, :, c].reshape(-1)[sample_idx].astype(np.float64), 1e-5, 1.0)
+        e_s = np.clip(e_flat[sample_idx, c].astype(np.float64), 1e-5, 1.0)
         beta_est = np.clip(-np.log(e_s) / z_s, 0.0, 6.0)
+        # Tiny spans and two-layer scenes cannot identify four exponential terms.
+        degenerate = np.unique(z_s).size < 4 or np.ptp(z_s) < 0.02 * max(float(np.median(z_s)), 0.1)
 
         best_popt: np.ndarray | None = None
         best_loss = float("inf")
 
         for trial in range(max(1, n_restarts)):
+            if degenerate:
+                break
             if trial == 0:
                 med_b = float(np.median(beta_est))
                 p0 = np.array([med_b * 0.7, -0.3, med_b * 0.3, -0.05])
@@ -120,6 +143,8 @@ def fit_attenuation(
                     p0=p0,
                     bounds=(lower, upper),
                     maxfev=4000,
+                    loss="soft_l1",
+                    f_scale=0.1,
                 )
                 pred = _double_exp(z_s, *popt)
                 loss = float(np.mean((pred - beta_est) ** 2))
@@ -166,18 +191,44 @@ def recover_scene(
     strength: float = 1.0,
     near_preserve_z: float = 0.0,
     original_linear: np.ndarray | None = None,
+    bluewater_protect: float = 0.0,
+    far_desat_start_frac: float = 0.65,
+    auto_z_clip: bool = False,
 ) -> np.ndarray:
     """Recover unattenuated scene J_c = D_c * min(exp(beta_D(z) * z), max_gain).
 
     Supports far-field gain capping (max_gain, z_clip), near-field strobe protection
     (near_preserve_z), and linear strength blending with the original image.
     """
-    z_eff = np.minimum(depth, float(z_clip)) if z_clip is not None else depth
+    if z_clip is not None and (not np.isfinite(z_clip) or z_clip <= 0.0):
+        raise ValueError("z_clip must be finite and positive")
+    if not np.isfinite(max_gain) or max_gain < 1.0:
+        raise ValueError("max_gain must be finite and at least 1")
+    # Explicit clipping takes precedence over automatic outlier rejection.
+    clip = z_clip if z_clip is not None else (float(np.percentile(depth, 95.0)) if auto_z_clip else None)
+    z_eff = np.minimum(depth, float(clip)) if clip is not None else depth
     z_eff = z_eff.astype(np.float32, copy=False)
     beta = evaluate_attenuation(z_eff, atten_params)
 
     exponent = np.clip(beta * z_eff[:, :, None], 0.0, 15.0)
     gain = np.minimum(np.exp(exponent), float(max_gain))
+
+    if bluewater_protect > 0.0:
+        direct = np.maximum(direct_signal, 0.0)
+        # Red with little measurable direct signal cannot support strong inverse
+        # transmission. Ratios distinguish bluewater from warm foreground coral.
+        reference = np.maximum(np.maximum(direct[:, :, 1], direct[:, :, 2]), 1e-5)
+        ratio = direct[:, :, 0] / reference
+        low_red = np.clip((0.35 - ratio) / 0.30, 0.0, 1.0)
+        low_red = low_red * low_red * (3.0 - 2.0 * low_red)
+        weight = float(np.clip(bluewater_protect, 0.0, 1.0)) * far_depth_weight(depth, far_desat_start_frac) * low_red
+        # Blend excess gain toward the better-observed blue channel, with a
+        # square-root gain ceiling when even blue is at the global gain cap.
+        # Green gets a gentler correction; the blue/cyan water hue is retained.
+        for c, amount in ((0, 1.0), (1, 0.5)):
+            target = np.minimum(gain[:, :, 2], np.sqrt(gain[:, :, c]))
+            excess = np.maximum(gain[:, :, c] - target, 0.0)
+            gain[:, :, c] -= amount * weight * excess
 
     if near_preserve_z > 0.0:
         # Smooth ramp from 0 at z=0 to 1 at z=near_preserve_z for strobe-lit near objects
