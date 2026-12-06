@@ -213,22 +213,41 @@ def recover_scene(
     exponent = np.clip(beta * z_eff[:, :, None], 0.0, 15.0)
     gain = np.minimum(np.exp(exponent), float(max_gain))
 
+    bw_open_weight: np.ndarray | None = None
+    bw_water_scale: np.ndarray | None = None
     if bluewater_protect > 0.0:
         direct = np.maximum(direct_signal, 0.0)
-        # Red with little measurable direct signal cannot support strong inverse
-        # transmission. Ratios distinguish bluewater from warm foreground coral.
-        reference = np.maximum(np.maximum(direct[:, :, 1], direct[:, :, 2]), 1e-5)
-        ratio = direct[:, :, 0] / reference
+        color_src = np.maximum(original_linear, 0.0) if original_linear is not None else direct
+        # Red with little measurable signal cannot support strong inverse transmission.
+        # Measuring ratio on original_linear avoids missing open water when backscatter
+        # subtraction drives far Green/Blue direct signal near the floor.
+        reference = np.maximum(np.maximum(color_src[:, :, 1], color_src[:, :, 2]), 1e-5)
+        ratio = color_src[:, :, 0] / reference
         low_red = np.clip((0.35 - ratio) / 0.30, 0.0, 1.0)
         low_red = low_red * low_red * (3.0 - 2.0 * low_red)
-        weight = float(np.clip(bluewater_protect, 0.0, 1.0)) * far_depth_weight(depth, far_desat_start_frac) * low_red
-        # Blend excess gain toward the better-observed blue channel, with a
-        # square-root gain ceiling when even blue is at the global gain cap.
-        # Green gets a gentler correction; the blue/cyan water hue is retained.
-        for c, amount in ((0, 1.0), (1, 0.5)):
-            target = np.minimum(gain[:, :, 2], np.sqrt(gain[:, :, c]))
-            excess = np.maximum(gain[:, :, c] - target, 0.0)
-            gain[:, :, c] -= amount * weight * excess
+        far_w = far_depth_weight(depth, far_desat_start_frac)
+        bw_strength = float(np.clip(bluewater_protect, 0.0, 1.0))
+        weight = bw_strength * far_w * low_red
+        # Damp excessive Red gain in far bluewater, and only damp Green excess above
+        # Blue so Green is never pulled below Blue (which creates a purple cast).
+        gb_min = np.minimum(gain[:, :, 1], gain[:, :, 2])
+        red_target = np.minimum(gb_min, np.sqrt(np.maximum(gain[:, :, 0], 1.0)))
+        gain[:, :, 0] -= weight * np.maximum(gain[:, :, 0] - red_target, 0.0)
+        gain[:, :, 1] -= 0.5 * weight * np.maximum(gain[:, :, 1] - gain[:, :, 2], 0.0)
+
+        if original_linear is not None:
+            # Open infinite water is backscatter-dominated (I ~= B -> D_gb << I_gb).
+            # Smoothly preserve neutral-scaled original water color so backscatter
+            # oversubtraction does not collapse bluewater into dark purple/maroon.
+            orig_gb = color_src[:, :, 1] + color_src[:, :, 2]
+            dir_gb = direct[:, :, 1] + direct[:, :, 2]
+            bs_frac = np.clip(1.0 - dir_gb / np.maximum(orig_gb, 1e-5), 0.0, 1.0)
+            open_mask = np.clip((bs_frac - 0.30) / 0.40, 0.0, 1.0)
+            open_mask = open_mask * open_mask * (3.0 - 2.0 * open_mask)
+            open_far_w = far_depth_weight(depth, max(0.35, far_desat_start_frac - 0.25))
+            bw_open_weight = np.clip(bw_strength * 1.6, 0.0, 0.92) * (open_far_w * low_red * open_mask)[:, :, None]
+            # Equal RGB scalar keeps original ocean cyan-blue hue intact at matched exposure.
+            bw_water_scale = np.minimum(gb_min, np.sqrt(float(max_gain)) * 1.35)[:, :, None]
 
     if near_preserve_z > 0.0:
         # Smooth ramp from 0 at z=0 to 1 at z=near_preserve_z for strobe-lit near objects
@@ -237,6 +256,9 @@ def recover_scene(
         gain = 1.0 + (gain - 1.0) * weight
 
     recovered = direct_signal.astype(np.float32, copy=False) * gain
+    if bw_open_weight is not None and bw_water_scale is not None and original_linear is not None:
+        water_ref = np.maximum(original_linear.astype(np.float32, copy=False), 0.0) * bw_water_scale
+        recovered = (1.0 - bw_open_weight) * recovered + bw_open_weight * water_ref
 
     strength = float(np.clip(strength, 0.0, 1.0))
     if strength < 1.0 and original_linear is not None:

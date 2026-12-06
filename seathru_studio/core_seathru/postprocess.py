@@ -35,12 +35,21 @@ def _far_chroma_suppress(srgb: np.ndarray, depth: np.ndarray, strength: float, s
     return np.where(weight > 0.0, cleaned, srgb)
 
 
+def _sample_flat(arr: np.ndarray, max_samples: int = 120_000) -> np.ndarray:
+    flat = arr.reshape(-1)
+    if flat.size <= max_samples:
+        return flat
+    step = max(1, flat.size // max_samples)
+    return flat[::step]
+
+
 def _trimmed_mean(channel: np.ndarray, low_pct: float = 5.0, high_pct: float = 95.0) -> float:
-    lo, hi = np.percentile(channel, [low_pct, high_pct])
-    mask = (channel >= lo) & (channel <= hi)
+    sample = _sample_flat(channel)
+    lo, hi = np.percentile(sample, [low_pct, high_pct])
+    mask = (sample >= lo) & (sample <= hi)
     if np.any(mask):
-        return float(channel[mask].mean())
-    return float(channel.mean())
+        return float(sample[mask].mean())
+    return float(sample.mean())
 
 
 def _apply_highlight_rolloff(img: np.ndarray, knee: float = 0.95) -> np.ndarray:
@@ -64,11 +73,25 @@ def _chroma_denoise_srgb(img_u8: np.ndarray, strength: float) -> np.ndarray:
         return img_u8
     ycrcb = cv2.cvtColor(img_u8, cv2.COLOR_RGB2YCrCb)
     y, cr, cb = cv2.split(ycrcb)
-    d = max(5, int(round(strength)) * 2 + 1)
+    h, w = y.shape
     sigma_color = float(strength * 6.0)
-    sigma_space = float(strength * 2.5)
-    cr_clean = cv2.bilateralFilter(cr, d=d, sigmaColor=sigma_color, sigmaSpace=sigma_space)
-    cb_clean = cv2.bilateralFilter(cb, d=d, sigmaColor=sigma_color, sigmaSpace=sigma_space)
+    if max(h, w) > 640:
+        # Chroma is perceptually low-frequency; half-res bilateral filtering preserves
+        # full-res Y sharpness while cutting latency ~4x for real-time previews.
+        half_w, half_h = max(1, w // 2), max(1, h // 2)
+        d = max(5, int(round(strength * 0.6)) * 2 + 1)
+        sigma_space = float(strength * 1.25)
+        cr_s = cv2.resize(cr, (half_w, half_h), interpolation=cv2.INTER_AREA)
+        cb_s = cv2.resize(cb, (half_w, half_h), interpolation=cv2.INTER_AREA)
+        cr_s = cv2.bilateralFilter(cr_s, d=d, sigmaColor=sigma_color, sigmaSpace=sigma_space)
+        cb_s = cv2.bilateralFilter(cb_s, d=d, sigmaColor=sigma_color, sigmaSpace=sigma_space)
+        cr_clean = cv2.resize(cr_s, (w, h), interpolation=cv2.INTER_LINEAR)
+        cb_clean = cv2.resize(cb_s, (w, h), interpolation=cv2.INTER_LINEAR)
+    else:
+        d = max(5, int(round(strength)) * 2 + 1)
+        sigma_space = float(strength * 2.5)
+        cr_clean = cv2.bilateralFilter(cr, d=d, sigmaColor=sigma_color, sigmaSpace=sigma_space)
+        cb_clean = cv2.bilateralFilter(cb, d=d, sigmaColor=sigma_color, sigmaSpace=sigma_space)
     merged = cv2.merge([y, cr_clean, cb_clean])
     return cv2.cvtColor(merged, cv2.COLOR_YCrCb2RGB)
 
@@ -110,7 +133,7 @@ def photo_finish(
 
         # Neutral (common) black-point anchor preserves shadow color balance without magenta shift
         if black_point_pct > 0.0:
-            bps = [float(np.percentile(img[:, :, c], black_point_pct)) for c in range(3)]
+            bps = [float(np.percentile(_sample_flat(img[:, :, c]), black_point_pct)) for c in range(3)]
             common_bp = min(bps) * 0.85
             if common_bp > 0.0:
                 img = np.maximum(img - common_bp, 0.0)
@@ -120,17 +143,17 @@ def photo_finish(
 
         # Exposure normalize using 99th percentile luminance -> 0.88
         lum = 0.2126 * img[:, :, 0] + 0.7152 * img[:, :, 1] + 0.0722 * img[:, :, 2]
-        p_hi = max(float(np.percentile(lum, 99.0)), 1e-5)
+        p_hi = max(float(np.percentile(_sample_flat(lum), 99.0)), 1e-5)
         img = img * (0.88 / p_hi)
     elif wb_mode == "percentile":
         for c in range(3):
-            lo, hi = np.percentile(img[:, :, c], [wb_percentile_low, wb_percentile_high])
+            lo, hi = np.percentile(_sample_flat(img[:, :, c]), [wb_percentile_low, wb_percentile_high])
             span = max(float(hi - lo), 1e-5)
             img[:, :, c] = np.maximum((img[:, :, c] - lo) / span, 0.0)
         img = _apply_damped_matrix(img)
     else:
         img = _apply_damped_matrix(img)
-        p_hi = max(float(np.percentile(img, 99.5)), 1e-5)
+        p_hi = max(float(np.percentile(_sample_flat(img), 99.5)), 1e-5)
         img = img / p_hi
 
     img = _apply_highlight_rolloff(img, knee=highlight_rolloff)
