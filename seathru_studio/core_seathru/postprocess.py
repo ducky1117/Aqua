@@ -65,14 +65,40 @@ def _apply_highlight_rolloff(img: np.ndarray, knee: float = 0.95) -> np.ndarray:
     return np.clip(out, 0.0, 1.0)
 
 
+def _fast_guided_chroma(guide_y: np.ndarray, src_crcb: np.ndarray, radius: int, eps: float = 1e-4) -> np.ndarray:
+    """Fast Guided Filter (He & Sun 2015): compute linear coefficients at half-res, apply at full-res Y."""
+    h, w = guide_y.shape
+    if max(h, w) <= 640:
+        return guided_filter(guide_y, src_crcb, radius=radius, eps=eps)
+    sh, sw = max(1, h // 2), max(1, w // 2)
+    r_sub = max(1, radius // 2)
+    k = 2 * r_sub + 1
+    I_s = cv2.resize(guide_y, (sw, sh), interpolation=cv2.INTER_AREA)
+    p_s = cv2.resize(src_crcb, (sw, sh), interpolation=cv2.INTER_AREA)
+    mean_I = cv2.boxFilter(I_s, -1, (k, k), borderType=cv2.BORDER_REFLECT)
+    var_I = np.maximum(cv2.boxFilter(I_s * I_s, -1, (k, k), borderType=cv2.BORDER_REFLECT) - mean_I * mean_I, 0.0)
+    denom = var_I + eps
+    out = np.empty_like(src_crcb)
+    for c in range(src_crcb.shape[2]):
+        pc = p_s[:, :, c]
+        mean_p = cv2.boxFilter(pc, -1, (k, k), borderType=cv2.BORDER_REFLECT)
+        cov_Ip = cv2.boxFilter(I_s * pc, -1, (k, k), borderType=cv2.BORDER_REFLECT) - mean_I * mean_p
+        a = cov_Ip / denom
+        b = mean_p - a * mean_I
+        mean_a = cv2.resize(cv2.boxFilter(a, -1, (k, k), borderType=cv2.BORDER_REFLECT), (w, h), interpolation=cv2.INTER_LINEAR)
+        mean_b = cv2.resize(cv2.boxFilter(b, -1, (k, k), borderType=cv2.BORDER_REFLECT), (w, h), interpolation=cv2.INTER_LINEAR)
+        out[:, :, c] = mean_a * guide_y + mean_b
+    return out
+
+
 def _chroma_denoise_srgb(img_u8: np.ndarray, strength: float) -> np.ndarray:
     """Suppress far-field Red/Magenta chroma noise while preserving luminance sharpness."""
     if strength <= 0.0:
         return img_u8
-    ycc = cv2.cvtColor(img_u8.astype(np.float32) / 255.0, cv2.COLOR_RGB2YCrCb)
+    ycc = cv2.cvtColor(img_u8.astype(np.float32) * (1.0 / 255.0), cv2.COLOR_RGB2YCrCb)
     y = ycc[:, :, 0]
     radius = max(1, int(round(strength)))
-    clean = guided_filter(y, ycc[:, :, 1:], radius=radius, eps=1e-5)
+    clean = _fast_guided_chroma(y, ycc[:, :, 1:], radius=radius, eps=1e-5)
     blend = float(np.clip(strength / 6.0, 0.0, 1.0))
     ycc[:, :, 1:] += blend * (clean - ycc[:, :, 1:])
     rgb = cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
@@ -100,16 +126,17 @@ def photo_finish(
 ) -> np.ndarray:
     """Convert recovered linear float32 scene J_c into display-ready uint8 RGB."""
     img = np.maximum(recovered_linear.astype(np.float32, copy=True), 0.0)
-    subject = None
+    subject_sample: np.ndarray | None = None
     if water_mask is not None:
         if water_mask.shape != img.shape[:2]:
             raise ValueError("water_mask must match image height and width")
-        candidate = water_mask < 0.5
-        if np.count_nonzero(candidate) >= 0.15 * candidate.size:
-            subject = candidate
+        cand_sample = _sample_flat(water_mask) < 0.5
+        if np.count_nonzero(cand_sample) >= 0.15 * cand_sample.size:
+            subject_sample = cand_sample
 
     def channel_samples(c: int) -> np.ndarray:
-        return img[:, :, c] if subject is None else img[:, :, c][subject]
+        s = _sample_flat(img[:, :, c])
+        return s if subject_sample is None else s[subject_sample]
 
     def _apply_damped_matrix(arr: np.ndarray) -> np.ndarray:
         if color_matrix is None or camera_matrix_weight <= 0.0:
@@ -127,18 +154,25 @@ def photo_finish(
         scales = np.clip(scales, 0.25, 4.0)
         img *= scales[None, None, :]
 
-        # Clamp each haze pedestal against the median and available subject signal.
-        if black_point_pct > 0.0:
-            bps = np.array([float(np.percentile(_sample_flat(channel_samples(c)), black_point_pct)) for c in range(3)])
-            bp = np.minimum(np.minimum(bps, np.median(bps) * 1.15) * 0.85, 0.5 * means * scales)
-            img = np.maximum(img - bp[None, None, :], 0.0)
-
         # Apply damped camera -> linear sRGB matrix AFTER R/G/B balance is restored
         img = _apply_damped_matrix(img)
 
-        # Exposure normalize using 99th percentile luminance -> 0.88
+        # Luminance-proportional black-point removal clears residual haze pedestals
+        # (even when Red is near 0) without altering dark RGB ratios into magenta.
         lum = 0.2126 * img[:, :, 0] + 0.7152 * img[:, :, 1] + 0.0722 * img[:, :, 2]
-        p_hi = max(float(np.percentile(_sample_flat(lum), 99.0)), 1e-5)
+        lum_sample = _sample_flat(lum)
+        lum_subj = lum_sample if subject_sample is None else lum_sample[subject_sample]
+        if black_point_pct > 0.0:
+            bp_y = float(np.percentile(lum_subj, black_point_pct)) * 0.85
+            if bp_y > 0.0:
+                lum_new = np.maximum(lum - bp_y, 0.0)
+                scale_y = np.where(lum > 1e-6, lum_new / np.maximum(lum, 1e-6), 0.0)
+                img *= scale_y[:, :, None]
+                lum = lum_new
+                lum_sample = _sample_flat(lum)
+
+        # Exposure normalize using 99th percentile luminance -> 0.88
+        p_hi = max(float(np.percentile(lum_sample, 99.0)), 1e-5)
         img = img * (0.88 / p_hi)
     elif wb_mode == "percentile":
         for c in range(3):
