@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
 import io
 import json
+import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -18,6 +22,7 @@ from PIL import Image
 from fastapi.testclient import TestClient
 
 from seathru_studio.config import SeaThruConfig
+from seathru_studio.core_seathru import attenuation as attenuation_mod
 from seathru_studio.core_seathru import postprocess as postprocess_mod
 from seathru_studio.depth_engine.base_depth import DepthEstimator
 from seathru_studio.ui import preview_app
@@ -322,6 +327,214 @@ class PreviewPerformanceTests(unittest.TestCase):
                 # render is dominated by core photo_finish (~200 ms at 1.2 MP on CPU).
                 self.assertLess(float(np.median(ms["draft"])), 150.0, f"render ms: {ms}")
                 self.assertLess(float(np.median(ms["preview"])), 500.0, f"render ms: {ms}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class PostWbBluewaterWiringTests(unittest.TestCase):
+    """Forward-compatible water_mask / original_preview_u8 / bluewater_protect forwarding."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="aqua_ui_wm_"))
+        make_underwater_png(self.tmp / "dive.png", h=120, w=160)
+        self.engine = preview_app.PreviewEngine(
+            [self.tmp], config=fast_config(), depth_estimator=CountingDepth(),
+            preview_max_dim=96, output_dir=self.tmp / "out",
+        )
+        self.pid = self.engine.list_photos()[0]["id"]
+
+    def tearDown(self) -> None:
+        self.engine.refresh_capabilities()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_inactive_before_core_merge(self) -> None:
+        if hasattr(attenuation_mod, "compute_open_water_mask") and "water_mask" in self.engine.finish_args:
+            self.skipTest("core already provides post-WB bluewater wiring")
+        self.assertFalse(self.engine.water_mask_enabled)
+        self.assertFalse(self.engine.capabilities()["open_water_mask"])
+        entry = self.engine.get_entry(self.pid)
+        self.assertIsNone(self.engine.water_mask_for(entry, "preview", 0.65))
+        self.assertEqual(self.engine.render_array(entry, {}).shape[:2], entry.preview_shape)
+
+    def test_original_u8_ready_for_every_tier(self) -> None:
+        entry = self.engine.get_entry(self.pid)
+        for tier, shape in (("draft", entry.draft_shape), ("preview", entry.preview_shape), ("full", entry.full_shape)):
+            u8 = entry.original_u8(tier)
+            self.assertEqual(u8.dtype, np.uint8)
+            self.assertEqual(u8.shape, (*shape, 3), tier)
+
+    def test_water_mask_and_original_forwarded_and_cached(self) -> None:
+        mask_calls: list[dict] = []
+        seen: list[dict] = []
+        original_finish = postprocess_mod.photo_finish
+
+        def compute_open_water_mask(original_linear, direct_signal, depth, far_desat_start_frac=0.65, guide_rgb=None):
+            mask_calls.append({"shape": depth.shape, "frac": far_desat_start_frac,
+                               "guide": None if guide_rgb is None else guide_rgb.shape})
+            return np.full(depth.shape, 0.5, np.float32)
+
+        def photo_finish_v3(recovered_linear, water_mask=None, original_preview_u8=None,
+                            bluewater_protect=0.35, **kw):
+            seen.append({"mask": water_mask, "orig": original_preview_u8, "bwp": bluewater_protect})
+            return original_finish(recovered_linear, **kw)
+
+        with mock.patch.object(attenuation_mod, "compute_open_water_mask", compute_open_water_mask, create=True), \
+                mock.patch.object(postprocess_mod, "photo_finish", photo_finish_v3):
+            self.engine.refresh_capabilities()
+            self.assertTrue(self.engine.water_mask_enabled)
+            caps = self.engine.capabilities()
+            self.assertTrue(caps["open_water_mask"])
+            self.assertTrue(caps["photo_finish_accepts_original_preview"])
+            self.assertNotIn("water_mask", caps["supported"])  # structural, never a slider
+
+            entry = self.engine.get_entry(self.pid)
+            for params in ({}, {"bluewater_protect": 0.9}, {"max_gain": 3.0}, {"contrast_strength": 0.5}):
+                self.engine.render_array(entry, params, tier="preview")
+            self.assertEqual(len(mask_calls), 1, "mask must be cached while far_desat_start_frac is unchanged")
+            self.assertEqual(mask_calls[0]["shape"], entry.preview_shape)
+            self.assertEqual(mask_calls[0]["guide"], (*entry.preview_shape, 3))
+            self.assertAlmostEqual(seen[1]["bwp"], 0.9)
+            for s in seen:
+                self.assertEqual(s["mask"].shape, entry.preview_shape)
+                self.assertIs(s["orig"], entry.preview_u8)
+
+            self.engine.render_array(entry, {"far_desat_start_frac": 0.5}, tier="preview")
+            self.assertEqual(len(mask_calls), 2)
+            self.assertAlmostEqual(mask_calls[-1]["frac"], 0.5)
+            self.engine.render_array(entry, {"far_desat_start_frac": 0.5, "strength": 0.3}, tier="preview")
+            self.assertEqual(len(mask_calls), 2)
+
+            self.engine.render_array(entry, {}, tier="draft")
+            self.assertEqual(len(mask_calls), 3)
+            self.assertEqual(seen[-1]["mask"].shape, entry.draft_shape)
+            self.assertEqual(seen[-1]["orig"].shape, (*entry.draft_shape, 3))
+            self.engine.render_array(entry, {"gamma": 2.4}, tier="draft")
+            self.assertEqual(len(mask_calls), 3)
+            self.assertEqual(entry.water_mask_computes, 3)
+
+            out = self.engine.save_full_res(self.pid, {})
+            self.assertEqual((out["height"], out["width"]), entry.full_shape)
+            self.assertEqual(seen[-1]["orig"].shape, (*entry.full_shape, 3))
+        self.engine.refresh_capabilities()
+
+    def test_defaults_follow_engine_config(self) -> None:
+        cfg = fast_config()
+        cfg.contrast_strength = 0.35
+        cfg.max_gain = 6.0
+        engine = preview_app.PreviewEngine([self.tmp], config=cfg, depth_estimator=CountingDepth(),
+                                           preview_max_dim=96, output_dir=self.tmp / "out")
+        caps = engine.capabilities()
+        self.assertAlmostEqual(caps["defaults"]["contrast_strength"], 0.35)
+        self.assertAlmostEqual(next(p for p in caps["params"] if p["name"] == "max_gain")["default"], 6.0)
+        self.assertAlmostEqual(engine.sanitize({})["contrast_strength"], 0.35)
+        self.assertAlmostEqual(engine.sanitize({"contrast_strength": 0.1})["contrast_strength"], 0.1)
+        _, fk = engine.build_kwargs({})
+        if "contrast_strength" in engine.finish_args:
+            self.assertAlmostEqual(fk["contrast_strength"], 0.35)
+        self.assertEqual(preview_app.default_params(SeaThruConfig())["max_gain"], SeaThruConfig().max_gain)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_batch_eval():
+    spec = importlib.util.spec_from_file_location("batch_eval_under_test", ROOT / "scripts" / "batch_eval.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class BatchEvalMetricsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.be = _load_batch_eval()
+
+    def test_percentiles_and_split_clipping(self) -> None:
+        rgb = np.full((10, 10, 3), (77, 81, 87), np.uint8)  # milky haze
+        rgb[0, :5] = (0, 0, 0)
+        rgb[1, :3] = (255, 10, 10)
+        st = self.be.image_stats(rgb)
+        self.assertEqual(st["rgb_p99"], [255.0, 81.0, 87.0])  # 3% of pixels at R=255 > 1% tail
+        self.assertEqual(st["rgb_p01"], [0.0, 0.0, 0.0])  # 5% black pixels
+        self.assertAlmostEqual(st["zero_clip_fraction"], 0.05)
+        self.assertAlmostEqual(st["highlight_clip_fraction"], 0.03)
+        haze = self.be.image_stats(np.full((10, 10, 3), (77, 81, 87), np.uint8))
+        self.assertEqual(haze["rgb_p01"], [77.0, 81.0, 87.0])
+        self.assertEqual(haze["zero_clip_fraction"], 0.0)
+
+    def test_dark_magenta_fraction(self) -> None:
+        rgb = np.full((10, 10, 3), (120, 170, 190), np.uint8)
+        rgb[:2] = (54, 0, 37)  # crushed-green maroon shadows: the 20% darkest pixels
+        st = self.be.image_stats(rgb)
+        self.assertAlmostEqual(st["dark_magenta_fraction"], 1.0)
+        self.assertEqual(st["rgb_p01"][1], 0.0)
+        rgb[:2] = (20, 30, 40)  # neutral-blue shadows
+        self.assertAlmostEqual(self.be.image_stats(rgb)["dark_magenta_fraction"], 0.0)
+
+    def test_far_hue_and_saturation(self) -> None:
+        rgb = np.zeros((20, 10, 3), np.uint8)
+        rgb[:10] = (200, 120, 90)       # near: warm
+        rgb[10:] = (20, 110, 200)       # far: ocean blue, hue ~210 deg
+        depth = np.repeat(np.linspace(0.0, 1.0, 20, dtype=np.float32)[:, None], 10, axis=1)
+        st = self.be.image_stats(rgb, depth)
+        self.assertGreater(st["far_hue_deg"], 190.0)
+        self.assertLess(st["far_hue_deg"], 230.0)
+        self.assertAlmostEqual(st["far_sat_mean"], 0.9, places=2)
+        self.assertEqual(len(st["far_rgb_mean"]), 3)
+        self.assertIn("far_positive_cr_rms", st)
+        # Circular mean must not average 350 and 10 degrees to 180.
+        h = self.be.circular_mean_hue_deg(np.array([350.0, 10.0]))
+        self.assertTrue(h < 1e-3 or h > 359.999, h)
+
+    def test_jsonable_diagnostics(self) -> None:
+        d = self.be.jsonable({"gain_cap_fraction": np.float32(0.25), "water_mask_mean": np.float64(0.5),
+                              "big": np.zeros((100, 100)), "nan": float("nan")})
+        self.assertEqual(json.loads(json.dumps(d, allow_nan=False))["gain_cap_fraction"], 0.25)
+        self.assertEqual(d["big"]["shape"], [100, 100])
+        self.assertIsNone(d["nan"])
+
+    def test_compare_prev_montage_end_to_end(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="aqua_be_"))
+        try:
+            srcs = [make_underwater_png(tmp / f"shot{i}.png", h=24, w=32, seed=i) for i in range(2)]
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(ROOT)
+            env["CUDA_VISIBLE_DEVICES"] = ""
+
+            def run(out: Path, *extra: str) -> subprocess.CompletedProcess:
+                cp = subprocess.run(
+                    [sys.executable, "-W", "ignore", str(ROOT / "scripts" / "batch_eval.py"),
+                     "--inputs", *map(str, srcs), "--mock-depth", "--chroma-denoise", "0",
+                     "--output-dir", str(out), *extra],
+                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=180,
+                )
+                self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+                return cp
+
+            v2, v3 = tmp / "v2", tmp / "v3"
+            run(v2, "--contrast", "0.0")
+            self.assertFalse((v2 / "v2_vs_v3_montage.jpg").exists())
+            prev = json.loads((v2 / "summary.json").read_text())
+            self.assertNotIn("compare_prev", prev)
+            after = prev["images"][0]["after"]
+            for key in ("rgb_p01", "rgb_p99", "zero_clip_fraction", "highlight_clip_fraction",
+                        "dark_magenta_fraction", "far_hue_deg", "far_sat_mean", "far_positive_cr_rms"):
+                self.assertIn(key, after)
+            self.assertIsInstance(prev["images"][0]["diagnostics"], dict)
+
+            cp = run(v3, "--contrast", "0.4", "--compare-prev", str(v2))
+            with Image.open(v3 / "v2_vs_v3_montage.jpg") as montage:
+                self.assertEqual(montage.size, (3 * 640, 2 * 510))
+            summary = json.loads((v3 / "summary.json").read_text())
+            cmp = summary["compare_prev"]
+            self.assertEqual(len(cmp["images"]), 2)
+            first = cmp["images"][0]
+            self.assertTrue(first["previous_output"].endswith("01_shot0_restored.jpg"))
+            for m in ("rgb_p01", "dark_magenta_fraction", "far_sat_mean", "far_positive_cr_rms", "chroma_rms"):
+                self.assertIsNotNone(first["previous"][m], m)
+                self.assertIsNotNone(first["new"][m], m)
+            self.assertIn("dark_magenta_fraction prev -> new", cp.stdout)
+            self.assertIn("| shot0.png |", cp.stdout)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
