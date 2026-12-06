@@ -47,7 +47,7 @@ def guided_filter(guide: np.ndarray, src: np.ndarray, radius: int = 16, eps: flo
 def estimate_illuminant(
     direct_signal: np.ndarray,
     depth: np.ndarray,
-    p: float = 0.5,
+    p: float = 0.08,
     f: float = 2.0,
     eps: float = 0.05,
     iters: int = 400,

@@ -26,7 +26,7 @@ class SeaThruConfig:
     min_direct_signal: float = 1e-4
 
     # Stage 3: Local Illuminant Map estimation
-    illuminant_p: float = 0.5
+    illuminant_p: float = 0.08
     illuminant_f: float = 2.0
     illuminant_eps: float = 0.05
     illuminant_iters: int = 400
@@ -55,7 +55,7 @@ class SeaThruConfig:
     gamma: float = 2.2
     far_desat_strength: float = 0.25
     far_desat_start_frac: float = 0.65
-    contrast_strength: float = 0.20
+    contrast_strength: float = 0.35
 
     # Video pipeline settings
     video_keyframe_interval: int = 12

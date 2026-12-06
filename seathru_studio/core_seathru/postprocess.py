@@ -9,13 +9,14 @@ import numpy as np
 
 from ..io_layer.image_io import linear_to_srgb
 from .attenuation import far_depth_weight
+from .illuminant import guided_filter
 
 
 def _soft_contrast(img: np.ndarray, strength: float) -> np.ndarray:
     """Monotone S-curve with fixed black/white endpoints and protected extremes."""
     x = np.clip(img, 0.0, 1.0)
-    # Derivative is >= 0.5 at strength=1, so no tone reversals or clipping.
-    return x + float(np.clip(strength, 0.0, 1.0)) * x * (1.0 - x) * (x - 0.5)
+    # Derivative remains >= 0.1 even at full strength.
+    return x + 1.8 * float(np.clip(strength, 0.0, 1.0)) * x * (1.0 - x) * (x - 0.5)
 
 
 def _far_chroma_suppress(srgb: np.ndarray, depth: np.ndarray, strength: float, start: float) -> np.ndarray:
@@ -23,16 +24,13 @@ def _far_chroma_suppress(srgb: np.ndarray, depth: np.ndarray, strength: float, s
     if depth.shape != srgb.shape[:2]:
         raise ValueError("depth must match image height and width")
     weight = (float(np.clip(strength, 0.0, 1.0)) * far_depth_weight(depth, start))[:, :, None]
-    ycc = cv2.cvtColor(srgb.astype(np.float32), cv2.COLOR_RGB2YCrCb)
-    chroma = ycc[:, :, 1:] - 0.5
-    # Reduce both chroma noise axes; further damp positive Cr (red/magenta)
-    # while leaving negative Cr ocean cyan direction intact.
-    chroma *= 1.0 - weight
-    chroma[:, :, 0] *= 1.0 - weight[:, :, 0] * (chroma[:, :, 0] > 0.0)
-    ycc[:, :, 1:] = chroma + 0.5
-    cleaned = np.clip(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB), 0.0, 1.0)
-    # Avoid even color-conversion roundoff on unprotected foreground pixels.
-    return np.where(weight > 0.0, cleaned, srgb)
+    y = 0.299 * srgb[:, :, 0] + 0.587 * srgb[:, :, 1] + 0.114 * srgb[:, :, 2]
+    # Analytic YCrCb update avoids two full-frame color conversions. Only Cr moves.
+    delta = np.maximum(0.713 * (srgb[:, :, 0] - y), 0.0) * weight[:, :, 0]
+    cleaned = srgb.copy()
+    cleaned[:, :, 0] -= 1.403 * delta
+    cleaned[:, :, 1] += 0.714 * delta
+    return np.clip(cleaned, 0.0, 1.0)
 
 
 def _sample_flat(arr: np.ndarray, max_samples: int = 120_000) -> np.ndarray:
@@ -71,29 +69,14 @@ def _chroma_denoise_srgb(img_u8: np.ndarray, strength: float) -> np.ndarray:
     """Suppress far-field Red/Magenta chroma noise while preserving luminance sharpness."""
     if strength <= 0.0:
         return img_u8
-    ycrcb = cv2.cvtColor(img_u8, cv2.COLOR_RGB2YCrCb)
-    y, cr, cb = cv2.split(ycrcb)
-    h, w = y.shape
-    sigma_color = float(strength * 6.0)
-    if max(h, w) > 640:
-        # Chroma is perceptually low-frequency; half-res bilateral filtering preserves
-        # full-res Y sharpness while cutting latency ~4x for real-time previews.
-        half_w, half_h = max(1, w // 2), max(1, h // 2)
-        d = max(5, int(round(strength * 0.6)) * 2 + 1)
-        sigma_space = float(strength * 1.25)
-        cr_s = cv2.resize(cr, (half_w, half_h), interpolation=cv2.INTER_AREA)
-        cb_s = cv2.resize(cb, (half_w, half_h), interpolation=cv2.INTER_AREA)
-        cr_s = cv2.bilateralFilter(cr_s, d=d, sigmaColor=sigma_color, sigmaSpace=sigma_space)
-        cb_s = cv2.bilateralFilter(cb_s, d=d, sigmaColor=sigma_color, sigmaSpace=sigma_space)
-        cr_clean = cv2.resize(cr_s, (w, h), interpolation=cv2.INTER_LINEAR)
-        cb_clean = cv2.resize(cb_s, (w, h), interpolation=cv2.INTER_LINEAR)
-    else:
-        d = max(5, int(round(strength)) * 2 + 1)
-        sigma_space = float(strength * 2.5)
-        cr_clean = cv2.bilateralFilter(cr, d=d, sigmaColor=sigma_color, sigmaSpace=sigma_space)
-        cb_clean = cv2.bilateralFilter(cb, d=d, sigmaColor=sigma_color, sigmaSpace=sigma_space)
-    merged = cv2.merge([y, cr_clean, cb_clean])
-    return cv2.cvtColor(merged, cv2.COLOR_YCrCb2RGB)
+    ycc = cv2.cvtColor(img_u8.astype(np.float32) / 255.0, cv2.COLOR_RGB2YCrCb)
+    y = ycc[:, :, 0]
+    radius = max(1, int(round(strength)))
+    clean = guided_filter(y, ycc[:, :, 1:], radius=radius, eps=1e-5)
+    blend = float(np.clip(strength / 6.0, 0.0, 1.0))
+    ycc[:, :, 1:] += blend * (clean - ycc[:, :, 1:])
+    rgb = cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
+    return np.clip(rgb * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
 
 
 def photo_finish(
@@ -110,10 +93,23 @@ def photo_finish(
     depth: np.ndarray | None = None,
     far_desat_strength: float = 0.0,
     far_desat_start_frac: float = 0.65,
-    contrast_strength: float = 0.0,
+    contrast_strength: float = 0.35,
+    water_mask: np.ndarray | None = None,
+    original_preview_u8: np.ndarray | None = None,
+    bluewater_protect: float = 0.0,
 ) -> np.ndarray:
     """Convert recovered linear float32 scene J_c into display-ready uint8 RGB."""
     img = np.maximum(recovered_linear.astype(np.float32, copy=True), 0.0)
+    subject = None
+    if water_mask is not None:
+        if water_mask.shape != img.shape[:2]:
+            raise ValueError("water_mask must match image height and width")
+        candidate = water_mask < 0.5
+        if np.count_nonzero(candidate) >= 0.15 * candidate.size:
+            subject = candidate
+
+    def channel_samples(c: int) -> np.ndarray:
+        return img[:, :, c] if subject is None else img[:, :, c][subject]
 
     def _apply_damped_matrix(arr: np.ndarray) -> np.ndarray:
         if color_matrix is None or camera_matrix_weight <= 0.0:
@@ -124,19 +120,18 @@ def photo_finish(
 
     if wb_mode == "gray_world":
         # Trimmed Gray World balancing in linear light
-        means = np.array([max(_trimmed_mean(img[:, :, c]), 1e-6) for c in range(3)], dtype=np.float32)
+        means = np.array([max(_trimmed_mean(channel_samples(c)), 1e-6) for c in range(3)], dtype=np.float32)
         target = float(np.mean(means))
         scales = target / means
         # Prevent extreme single-channel runaway (e.g. if Red was near-zero)
         scales = np.clip(scales, 0.25, 4.0)
         img *= scales[None, None, :]
 
-        # Neutral (common) black-point anchor preserves shadow color balance without magenta shift
+        # Clamp each haze pedestal against the median and available subject signal.
         if black_point_pct > 0.0:
-            bps = [float(np.percentile(_sample_flat(img[:, :, c]), black_point_pct)) for c in range(3)]
-            common_bp = min(bps) * 0.85
-            if common_bp > 0.0:
-                img = np.maximum(img - common_bp, 0.0)
+            bps = np.array([float(np.percentile(_sample_flat(channel_samples(c)), black_point_pct)) for c in range(3)])
+            bp = np.minimum(np.minimum(bps, np.median(bps) * 1.15) * 0.85, 0.5 * means * scales)
+            img = np.maximum(img - bp[None, None, :], 0.0)
 
         # Apply damped camera -> linear sRGB matrix AFTER R/G/B balance is restored
         img = _apply_damped_matrix(img)
@@ -159,9 +154,15 @@ def photo_finish(
     img = _apply_highlight_rolloff(img, knee=highlight_rolloff)
     srgb = linear_to_srgb(img, gamma=gamma)
     if contrast_strength > 0.0:
-        srgb = _soft_contrast(srgb, contrast_strength)
+        y = srgb @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+        srgb = np.clip(srgb * (_soft_contrast(y, contrast_strength) / np.maximum(y, 1e-5))[:, :, None], 0.0, 1.0)
     if depth is not None and far_desat_strength > 0.0:
         srgb = _far_chroma_suppress(srgb, depth, far_desat_strength, far_desat_start_frac)
+    if water_mask is not None and original_preview_u8 is not None and bluewater_protect > 0.0:
+        if original_preview_u8.shape != img.shape:
+            raise ValueError("original_preview_u8 must match image shape")
+        w = np.clip(bluewater_protect * water_mask, 0.0, 0.90)[:, :, None]
+        srgb = (1.0 - w) * srgb + w * (original_preview_u8.astype(np.float32) / 255.0)
     out_u8 = np.clip(srgb * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
 
     if chroma_denoise_strength > 0.0:

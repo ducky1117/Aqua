@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.optimize import curve_fit
+from scipy.optimize import least_squares
 
 CHANNEL_NAMES = ("R", "G", "B")
 
@@ -124,10 +124,9 @@ def fit_backscatter(
     n_restarts: int = 12,
     seed: int = 42,
 ) -> BackscatterParams:
-    """Fit per-channel Sea-Thru backscatter curves using multi-start bounded curve_fit."""
+    """Fit bounded backscatter curves with a dark-envelope overshoot penalty."""
     rng = np.random.default_rng(seed)
-    lower = np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float64)
-    upper = np.array([1.0, 5.0, 1.0, 5.0], dtype=np.float64)
+    lower = np.array([0.0, 0.03, 0.0, 0.0], dtype=np.float64)
 
     fitted: list[BackscatterChannelParams] = []
     for c in range(3):
@@ -139,6 +138,23 @@ def fit_backscatter(
         i_pts = np.clip(i_pts, 0.0, 1.0)
         degenerate = np.unique(z_pts).size < 4 or np.ptp(z_pts) < 0.02 * max(float(np.median(z_pts)), 0.1)
         i_max = max(float(np.percentile(i_pts, 98)), 1e-4)
+        near = i_pts[z_pts <= np.percentile(z_pts, 20)]
+        far = i_pts[z_pts >= np.percentile(z_pts, 80)]
+        upper = np.array([
+            min(1.0, max(float(np.percentile(far, 95)) * 1.35, i_max * 1.25, 0.02)),
+            5.0, max(min(0.5 * float(np.median(near)), 0.35 * i_max), 1e-5), 5.0,
+        ])
+        # Penalize pure-water overshoot separately from near-field reflectance.
+        edges = np.linspace(float(z_pts.min()), float(z_pts.max()) + 1e-8, 11)
+        bins = [(z_pts[(z_pts >= lo) & (z_pts < hi)], i_pts[(z_pts >= lo) & (z_pts < hi)])
+                for lo, hi in zip(edges[:-1], edges[1:])]
+        z_bins = np.array([np.median(z) for z, i in bins if len(i)])
+        floors = np.array([np.percentile(i, 20) for z, i in bins if len(i)])
+
+        def residual(p: np.ndarray) -> np.ndarray:
+            pure = p[0] * (1.0 - np.exp(-p[1] * z_bins))
+            penalty = np.maximum(pure - floors, 0.0) * np.sqrt(z_pts.size / max(len(floors), 1))
+            return np.concatenate([_backscatter_fit_model(z_pts, *p) - i_pts, penalty])
         best_popt: np.ndarray | None = None
         best_loss = float("inf")
 
@@ -158,18 +174,16 @@ def fit_backscatter(
                 )
             p0 = np.clip(p0, lower + 1e-6, upper - 1e-6)
             try:
-                popt, _ = curve_fit(
-                    _backscatter_fit_model,
-                    z_pts,
-                    i_pts,
-                    p0=p0,
+                result = least_squares(
+                    residual,
+                    x0=p0,
                     bounds=(lower, upper),
-                    maxfev=4000,
+                    max_nfev=4000,
                     loss="soft_l1",
                     f_scale=0.01,
                 )
-                pred = _backscatter_fit_model(z_pts, *popt)
-                loss = float(np.mean((pred - i_pts) ** 2))
+                popt = result.x
+                loss = float(np.mean(residual(popt) ** 2))
                 if loss < best_loss:
                     best_loss = loss
                     best_popt = popt
@@ -190,7 +204,7 @@ def fit_backscatter(
                 beta_B=float(best_popt[1]),
                 J_prime=float(best_popt[2]),
                 beta_D_prime=float(best_popt[3]),
-                rmse=float(np.sqrt(best_loss)),
+                rmse=float(np.sqrt(np.mean((_backscatter_fit_model(z_pts, *best_popt) - i_pts) ** 2))),
             )
         )
 
@@ -212,8 +226,18 @@ def remove_backscatter(
     depth: np.ndarray,
     params: BackscatterParams,
     min_direct: float = 1e-4,
+    max_subtract_frac: float = 0.88,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Subtract water backscatter from linear image and return (D_c, B_c)."""
     bc = evaluate_backscatter(depth, params)
-    dc = np.maximum(img.astype(np.float32, copy=False) - bc, min_direct)
+    if not 0.0 <= max_subtract_frac <= 1.0:
+        raise ValueError("max_subtract_frac must be in [0, 1]")
+    signal = np.maximum(img.astype(np.float32, copy=False), 0.0)
+    capped = np.minimum(bc, max_subtract_frac * signal)
+    # Couple water channels only: near-zero Red must not veto veil removal.
+    gb = bc[:, :, 1:]
+    scale = np.minimum(1.0, np.min(max_subtract_frac * signal[:, :, 1:] / np.maximum(gb, 1e-6), axis=2))
+    coupled = np.all(gb > 1e-4, axis=2)
+    capped[:, :, 1:] = np.where(coupled[:, :, None], gb * scale[:, :, None], capped[:, :, 1:])
+    dc = np.maximum(signal - capped, min_direct)
     return dc, bc

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import time
 
@@ -21,7 +21,7 @@ from ..io_layer import (
     load_preview_srgb,
     save_image,
 )
-from .attenuation import AttenParams, evaluate_attenuation, fit_attenuation, recover_scene
+from .attenuation import AttenParams, compute_open_water_mask, evaluate_attenuation, fit_attenuation, recover_scene
 from .backscatter import (
     CHANNEL_NAMES,
     BackscatterParams,
@@ -48,6 +48,7 @@ class SeaThruResult:
     atten_params: AttenParams
     dark_pts: dict[int, tuple[np.ndarray, np.ndarray]]
     timings_sec: dict[str, float]
+    diagnostics: dict[str, object] = field(default_factory=dict)
 
 
 class SeaThruPipeline:
@@ -139,6 +140,7 @@ class SeaThruPipeline:
         depth: np.ndarray,
         bs_params: BackscatterParams,
         atten_params: AttenParams,
+        preview_u8: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Apply pre-fitted (or interpolated) Sea-Thru params without re-fitting."""
         direct_signal, bs_map = remove_backscatter(
@@ -157,6 +159,7 @@ class SeaThruPipeline:
             near_preserve_z=self.cfg.near_preserve_z,
             original_linear=linear_img,
         )
+        water_mask = self._water_mask(linear_img, direct_signal, depth, preview_u8)
         out_u8 = photo_finish(
             recovered,
             wb_mode=self.cfg.wb_mode,
@@ -170,8 +173,22 @@ class SeaThruPipeline:
             far_desat_strength=self.cfg.far_desat_strength,
             far_desat_start_frac=self.cfg.far_desat_start_frac,
             contrast_strength=self.cfg.contrast_strength,
+            water_mask=water_mask,
+            original_preview_u8=preview_u8,
+            bluewater_protect=self.cfg.bluewater_protect,
         )
         return out_u8, bs_map, direct_signal, recovered
+
+    def _water_mask(
+        self, linear_img: np.ndarray, direct_signal: np.ndarray,
+        depth: np.ndarray, preview_u8: np.ndarray | None,
+    ) -> np.ndarray | None:
+        if self.cfg.bluewater_protect <= 0.0:
+            return None
+        return compute_open_water_mask(
+            linear_img, direct_signal, depth,
+            far_desat_start_frac=self.cfg.far_desat_start_frac, guide_rgb=preview_u8,
+        )
 
     def process_image_file(
         self,
@@ -215,6 +232,7 @@ class SeaThruPipeline:
             near_preserve_z=self.cfg.near_preserve_z,
             original_linear=linear_img,
         )
+        water_mask = self._water_mask(linear_img, direct_signal, depth, preview_u8)
         out_u8 = photo_finish(
             recovered,
             wb_mode=self.cfg.wb_mode,
@@ -230,9 +248,17 @@ class SeaThruPipeline:
             far_desat_strength=self.cfg.far_desat_strength,
             far_desat_start_frac=self.cfg.far_desat_start_frac,
             contrast_strength=self.cfg.contrast_strength,
+            water_mask=water_mask,
+            original_preview_u8=preview_u8,
+            bluewater_protect=self.cfg.bluewater_protect,
         )
         timings["recover_and_post"] = time.perf_counter() - t0
 
+        z_cap = self.cfg.z_clip
+        if z_cap is None and self.cfg.auto_z_clip:
+            z_cap = float(np.percentile(depth, 95.0))
+        z_eff = depth if z_cap is None else np.minimum(depth, z_cap)
+        raw_gain = np.exp(np.clip(evaluate_attenuation(z_eff, atten_params) * z_eff[:, :, None], 0.0, 15.0))
         result = SeaThruResult(
             output_rgb=out_u8,
             depth=depth,
@@ -244,6 +270,10 @@ class SeaThruPipeline:
             atten_params=atten_params,
             dark_pts=dark_pts,
             timings_sec=timings,
+            diagnostics={
+                "gain_cap_fraction": (raw_gain > 0.95 * self.cfg.max_gain).mean(axis=(0, 1)).tolist(),
+                "water_mask_mean": float(water_mask.mean()) if water_mask is not None else 0.0,
+            },
         )
 
         if output_path is not None:
