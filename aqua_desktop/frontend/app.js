@@ -225,7 +225,7 @@
     try { info = await invoke(CMD.GET_APP_INFO); } catch (e) { toast(`get_app_info 실패: ${errText(e)}`, true); return; }
     state.info = info || {};
     const provider = String(pick(info, "provider", "active_provider", "default_provider") || "cpu");
-    const dml = !!(pick(info, "directml_available", "directml", "dml_available") ?? /directml|dml/i.test(provider));
+    const dml = !!(pick(info, "directml_compiled", "directml_available", "directml", "dml_available") ?? /directml|dml/i.test(provider));
     const isGpu = /directml|dml|gpu|cuda/i.test(provider) || (provider === "auto" && dml);
     setPill("pillProvider", isGpu ? "gpu" : "", isGpu ? "DirectML GPU" : "CPU", `provider: ${provider}`);
 
@@ -236,8 +236,8 @@
     setPill("pillModel", modelReady ? "ok" : "warn", modelOk && state.modelPath ? "ONNX OK" : (state.mockDepth ? "Mock depth" : "모델 선택 필요"),
       state.modelPath || "ONNX 깊이 모델이 필요합니다");
 
-    const ff = pick(info, "ffmpeg", "ffmpeg_path", "ffmpeg.path");
-    const ffOk = !!(pick(info, "ffmpeg_ok", "ffmpeg_available", "ffmpeg.ok") ?? !!ff);
+    const ff = pick(info, "ffmpeg_version", "ffmpeg", "ffmpeg_path", "ffmpeg.path");
+    const ffOk = !!(pick(info, "ffmpeg_found", "ffmpeg_ok", "ffmpeg_available", "ffmpeg.ok") ?? !!ff);
     setPill("pillFfmpeg", ffOk ? "ok" : "warn", ffOk ? "FFmpeg OK" : "FFmpeg 미설치", typeof ff === "string" ? ff : "");
 
     $("modelPath").value = state.modelPath || "";
@@ -854,48 +854,103 @@
   }
 
   // --- synchronized comparison player ---
-  function setVideoSource(el, path, bust = false) {
-    if (!path) { el.removeAttribute("src"); return; }
-    const src = bridge.fileSrc(path);
-    el.src = bust && src && !src.startsWith("data:") && !src.startsWith("blob:") ? `${src}${src.includes("?") ? "&" : "?"}t=${Date.now()}` : src;
+  function isPlayableVideo(el) {
+    return !!(el && (el.currentSrc || el.getAttribute("src")) && el.readyState >= 1 && isFinite(el.duration) && el.duration > 0);
+  }
+  function setVideoSource(el, path) {
+    if (!path) { el.removeAttribute("src"); el.load(); syncVideoPlayers(); return; }
+    // Strip Windows extended-length UNC prefix if present before convertFileSrc
+    const cleanPath = String(path).replace(/^\\\\\?\\/, "");
+    const src = bridge.fileSrc(cleanPath);
+    el.pause();
+    el.removeAttribute("src");
+    el.load();
+    el.src = src;
     el.load();
     syncVideoPlayers();
   }
   function syncVideoPlayers() {
     const a = $("videoOriginal"), b = $("videoRestored");
-    const has = !!(a.currentSrc || a.getAttribute("src"));
-    $("videoPlayBtn").disabled = !has;
-    $("videoScrub").disabled = !has;
-    if (!has) { $("videoTime").textContent = "0:00 / 0:00"; return; }
-    const d = a.duration || b.duration || 0;
-    $("videoTime").textContent = `${fmtClock(a.currentTime)} / ${fmtClock(d)}`;
+    const aOk = isPlayableVideo(a), bOk = isPlayableVideo(b);
+    const master = aOk ? a : (bOk ? b : null);
+    const hasSrc = !!(a.getAttribute("src") || b.getAttribute("src"));
+    $("videoPlayBtn").disabled = !hasSrc;
+    $("videoScrub").disabled = !master;
+    if (!master) { $("videoTime").textContent = "0:00 / 0:00"; return; }
+    $("videoTime").textContent = `${fmtClock(master.currentTime)} / ${fmtClock(master.duration)}`;
   }
   function initVideoPlayer() {
     const a = $("videoOriginal"), b = $("videoRestored"), play = $("videoPlayBtn"), scrub = $("videoScrub");
-    const hasB = () => !!(b.currentSrc || b.getAttribute("src"));
     let scrubbing = false;
+    const masterEl = () => (isPlayableVideo(a) ? a : (isPlayableVideo(b) ? b : null));
+    const slaveEl = () => (isPlayableVideo(a) && isPlayableVideo(b) ? b : null);
+
     play.addEventListener("click", async () => {
-      if (a.paused) {
-        if (hasB() && Math.abs(b.currentTime - a.currentTime) > 0.05) b.currentTime = a.currentTime;
-        try { await Promise.all([a.play(), hasB() ? b.play() : Promise.resolve()]); } catch (e) { toast(`재생 실패: ${errText(e)}`, true); }
-      } else { a.pause(); if (hasB()) b.pause(); }
+      const m = masterEl();
+      const s = slaveEl();
+      if (!m) {
+        toast("영상 메타데이터를 아직 불러오지 못했습니다. (원본이 HEVC/H.265인 경우 '폴더에서 열기'로 외부 플레이어 재생 가능)", true);
+        return;
+      }
+      if (m.paused) {
+        if (s && Math.abs(s.currentTime - m.currentTime) > 0.05) s.currentTime = Math.min(m.currentTime, s.duration || m.currentTime);
+        try {
+          await m.play();
+          if (s) s.play().catch(() => {});
+        } catch (e) { toast(`재생 실패: ${errText(e)}`, true); }
+      } else {
+        a.pause(); b.pause();
+      }
     });
-    a.addEventListener("play", () => { play.textContent = "❚❚ 일시정지"; });
-    a.addEventListener("pause", () => { play.textContent = "▶ 재생"; if (hasB()) b.pause(); });
-    a.addEventListener("ended", () => { if (hasB()) b.pause(); });
-    a.addEventListener("loadedmetadata", syncVideoPlayers);
-    b.addEventListener("loadedmetadata", () => { if (hasB()) b.currentTime = a.currentTime || 0; syncVideoPlayers(); });
-    a.addEventListener("timeupdate", () => {
-      if (!scrubbing && a.duration) scrub.value = String(Math.round((a.currentTime / a.duration) * 1000));
-      // drift correction keeps the restored clip locked to the original
-      if (hasB() && !a.paused && Math.abs(b.currentTime - a.currentTime) > 0.12) b.currentTime = a.currentTime;
-      syncVideoPlayers();
-    });
+
+    for (const el of [a, b]) {
+      el.addEventListener("play", () => { if (el === masterEl()) play.textContent = "❚❚ 일시정지"; });
+      el.addEventListener("pause", () => {
+        if (el === masterEl()) {
+          play.textContent = "▶ 재생";
+          const s = slaveEl(); if (s && !s.paused) s.pause();
+        }
+      });
+      el.addEventListener("ended", () => {
+        if (el === masterEl()) {
+          play.textContent = "▶ 재생";
+          const s = slaveEl(); if (s) s.pause();
+        }
+      });
+      el.addEventListener("loadedmetadata", () => {
+        if (el === b && isPlayableVideo(a)) b.currentTime = Math.min(a.currentTime || 0, b.duration || 0);
+        syncVideoPlayers();
+      });
+      el.addEventListener("timeupdate", () => {
+        const m = masterEl();
+        if (el !== m) return;
+        if (!scrubbing && m.duration) scrub.value = String(Math.round((m.currentTime / m.duration) * 1000));
+        const s = slaveEl();
+        if (s && !m.paused && Math.abs(s.currentTime - m.currentTime) > 0.12) {
+          s.currentTime = Math.min(m.currentTime, s.duration || m.currentTime);
+        }
+        syncVideoPlayers();
+      });
+      el.addEventListener("error", () => {
+        if (!el.getAttribute("src")) return;
+        const label = el === a ? "원본 영상" : "복원 영상";
+        const code = el.error ? el.error.code : 0;
+        if (code === 3 || code === 4) {
+          toast(`${label} 코덱/경로를 내장 플레이어에서 재생할 수 없습니다 (HEVC 등). '폴더에서 열기'를 이용하세요.`, true, 5500);
+        }
+        syncVideoPlayers();
+      });
+    }
+
     scrub.addEventListener("input", () => {
       scrubbing = true;
-      const d = a.duration || b.duration || 0;
-      const t = (parseInt(scrub.value, 10) / 1000) * d;
-      if (isFinite(t)) { a.currentTime = t; if (hasB()) b.currentTime = Math.min(t, b.duration || t); }
+      const m = masterEl();
+      if (!m || !m.duration) return;
+      const t = (parseInt(scrub.value, 10) / 1000) * m.duration;
+      if (isFinite(t)) {
+        if (isPlayableVideo(a)) a.currentTime = Math.min(t, a.duration || t);
+        if (isPlayableVideo(b)) b.currentTime = Math.min(t, b.duration || t);
+      }
       syncVideoPlayers();
     });
     scrub.addEventListener("change", () => { scrubbing = false; });

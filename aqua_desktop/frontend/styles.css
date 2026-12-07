@@ -104,7 +104,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .stats { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 0; font-size: 12px; }
 .stats dt { color: var(--muted); }
 .stats dd { margin: 0; text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.stats.compact { grid-template-columns: repeat(4, auto 1fr); margin-top: 8px; }
+.stats.compact { grid-template-columns: repeat(2, auto 1fr); margin-top: 8px; gap: 4px 14px; }
 
 /* ---------- photo studio ---------- */
 .photo-layout { display: grid; grid-template-columns: 1fr 340px; }

@@ -9,7 +9,7 @@
     "windows": [{ "label": "main", "title": "Aqua — Sea-Thru Underwater Studio", "width": 1440, "height": 900, "minWidth": 1080, "minHeight": 700, "backgroundColor": "#0b121a" }],
     "security": {
       "assetProtocol": { "enable": true, "scope": ["**"] },
-      "csp": "default-src 'self' asset: https://asset.localhost data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: https://asset.localhost data: blob:; media-src 'self' asset: https://asset.localhost data: blob:; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self' asset: http://asset.localhost https://asset.localhost data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost https://asset.localhost data: blob:; media-src 'self' asset: http://asset.localhost https://asset.localhost data: blob:; connect-src ipc: http://ipc.localhost http://asset.localhost https://asset.localhost"
     }
   },
   "bundle": { "active": true, "targets": ["nsis", "msi"], "icon": ["icons/icon.ico", "icons/128x128.png", "icons/32x32.png"], "windows": { "nsis": { "installMode": "currentUser" } } }
