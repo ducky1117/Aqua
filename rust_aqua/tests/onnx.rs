@@ -35,6 +35,20 @@ fn tiny_onnx_cpu_model_and_metadata() {
             .all(|&v| v.is_finite() && (1.5..=9.0).contains(&v))
     );
     assert!(z.data[0] < z.data[15]);
+    let mut session = depth::DepthSession::load(&model, 1, "cpu").unwrap();
+    assert_eq!(session.provider, "cpu");
+    for _ in 0..3 {
+        assert_eq!(session.infer(&preview, 4, 4).unwrap().data, z.data);
+        let scaled = session.infer_scaled(&preview, 4, 4, 0.5).unwrap();
+        assert_eq!(scaled.shape(), [4, 4]);
+        assert!(
+            scaled
+                .data
+                .iter()
+                .all(|v| v.is_finite() && (1.5..=9.0).contains(v))
+        );
+    }
+    assert!(session.infer_scaled(&preview, 4, 4, 0.0).is_err());
     std::fs::write(model.with_extension("meta.json"), r#"{"std":[1,0,1]}"#).unwrap();
     assert!(depth::read_meta(&model).is_err());
 }
