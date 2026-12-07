@@ -73,6 +73,14 @@ pub struct VideoJobRequest {
     pub tone_ema: f32,
     pub depth_scale: f32,
     pub no_interpolate: bool,
+    pub interpolate: Option<bool>,
+    pub max_gain: Option<f32>,
+    pub bluewater_protect: Option<f32>,
+    pub far_desat: Option<f32>,
+    pub far_desat_start_frac: Option<f32>,
+    pub contrast: Option<f32>,
+    pub strength: Option<f32>,
+    pub chroma_denoise: Option<f32>,
     pub crf: u8,
     pub preset: String,
     pub threads: Option<usize>,
@@ -94,6 +102,14 @@ impl Default for VideoJobRequest {
             tone_ema: 0.08,
             depth_scale: 0.5,
             no_interpolate: false,
+            interpolate: None,
+            max_gain: None,
+            bluewater_protect: None,
+            far_desat: None,
+            far_desat_start_frac: None,
+            contrast: None,
+            strength: None,
+            chroma_denoise: None,
             crf: 18,
             preset: "fast".into(),
             threads: None,
@@ -103,13 +119,14 @@ impl Default for VideoJobRequest {
 #[derive(Deserialize)]
 #[serde(default)]
 pub struct BatchPhotosRequest {
-    #[serde(alias = "paths", alias = "files")]
+    #[serde(alias = "inputs", alias = "paths", alias = "files")]
     pub input_paths: Vec<String>,
     pub output_dir: String,
     pub model_path: Option<String>,
     pub provider: Option<String>,
     pub mock_depth: bool,
     pub params: TuneParams,
+    #[serde(alias = "format")]
     pub extension: String,
 }
 impl Default for BatchPhotosRequest {
@@ -126,7 +143,15 @@ impl Default for BatchPhotosRequest {
     }
 }
 
-fn video_args(req: VideoJobRequest) -> Result<VideoArgs> {
+fn video_args(mut req: VideoJobRequest) -> Result<VideoArgs> {
+    if let Some(v) = req.max_gain { req.params.max_gain = v; }
+    if let Some(v) = req.bluewater_protect { req.params.bluewater_protect = v; }
+    if let Some(v) = req.far_desat { req.params.far_desat_strength = v; }
+    if let Some(v) = req.far_desat_start_frac { req.params.far_desat_start_frac = v; }
+    if let Some(v) = req.contrast { req.params.contrast_strength = v; }
+    if let Some(v) = req.strength { req.params.strength = v; }
+    if let Some(v) = req.chroma_denoise { req.params.chroma_denoise_strength = v; }
+    if let Some(interp) = req.interpolate { req.no_interpolate = !interp; }
     validate(&req.params)?;
     ensure!(
         req.keyframe_interval > 0 && req.max_frames != Some(0),

@@ -776,9 +776,6 @@
       ...settings,
       preview_clip_seconds: previewSeconds,
     };
-    // Compatibility aliases for backends that name the paths input/output.
-    req.input = req.input_path;
-    req.output = req.output_path;
     resetVideoProgress();
     setVideoStatus("running", previewSeconds ? "10초 미리보기" : "전체 복원");
     v.running = true;
@@ -977,7 +974,6 @@
       provider: state.photoProvider,
       mock_depth: !!state.mockDepth,
     };
-    req.paths = req.inputs; // compatibility alias
     $("batchLog").innerHTML = "";
     for (const li of $("batchQueue").children) li.className = "";
     setBatchProgress(0, b.files.length);
@@ -1009,7 +1005,7 @@
     b.done = done;
     const pct = num(pick(p, "pct", "percent"));
     setBatchProgress(done, total, pct);
-    const file = pick(p, "file", "input", "input_path", "current");
+    const file = pick(p, "current_file", "file", "input", "input_path", "current");
     const status = String(pick(p, "status", "state") || "").toLowerCase();
     if (file) {
       const li = [...$("batchQueue").children].find((x) => x.dataset.path === file);
