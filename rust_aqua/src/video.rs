@@ -15,10 +15,11 @@ use rayon::prelude::*;
 use std::{
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 pub struct VideoArgs {
     pub input: PathBuf,
     #[arg(short, long)]
@@ -139,6 +140,7 @@ struct Frame {
     depth: Image,
 }
 pub struct VideoProcessor {
+    args: VideoArgs,
     cfg: Config,
     session: Option<DepthSession>,
     temporal: TemporalParamFilter,
@@ -176,6 +178,7 @@ impl VideoProcessor {
             .map_or("mock", |s| s.provider.as_str())
             .to_owned();
         Ok(Self {
+            args: a.clone(),
             cfg: Config {
                 max_gain: a.max_gain,
                 bluewater_protect: a.bluewater_protect,
@@ -263,10 +266,13 @@ impl VideoProcessor {
         start: Endpoint,
         end: Option<Endpoint>,
         writer: &mut VideoWriter,
-        progress: &mut Progress,
+        progress: &mut Progress<'_>,
     ) -> Result<()> {
         let n = pending.len();
         for (i, frame) in pending.drain(..).enumerate() {
+            if progress.cancelled() {
+                break;
+            }
             let endpoint = end.map_or(start, |end| {
                 let t = i as f32 / n as f32;
                 Endpoint {
@@ -280,6 +286,58 @@ impl VideoProcessor {
         Ok(())
     }
     pub fn process(&mut self, a: &VideoArgs) -> Result<usize> {
+        Ok(self.process_with_progress(a, None, |_| {})?.processed)
+    }
+    pub fn process_video(
+        &mut self,
+        input: &Path,
+        output: &Path,
+        max_frames: Option<usize>,
+    ) -> Result<VideoStats> {
+        self.process_video_with_progress(input, output, max_frames, None, |_| {})
+    }
+    pub fn process_video_with_progress<F: FnMut(VideoProgress)>(
+        &self,
+        input: &Path,
+        output: &Path,
+        max_frames: Option<usize>,
+        cancel: Option<&AtomicBool>,
+        on_progress: F,
+    ) -> Result<VideoStats> {
+        let mut args = self.args.clone();
+        args.input = input.into();
+        args.output = output.into();
+        args.max_frames = max_frames;
+        // A fresh temporal state makes this immutable convenience entry point safe
+        // to reuse. Existing callers can keep their session via process_with_progress.
+        Self::new(
+            &args,
+            args.threads
+                .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)),
+        )?
+        .process_with_progress(&args, cancel, on_progress)
+    }
+    pub fn process_with_progress<F: FnMut(VideoProgress)>(
+        &mut self,
+        a: &VideoArgs,
+        cancel: Option<&AtomicBool>,
+        mut on_progress: F,
+    ) -> Result<VideoStats> {
+        ensure!(a.input != a.output, "input and output paths must differ");
+        ensure!(a.max_frames != Some(0), "max frames must be positive");
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            on_progress(VideoProgress {
+                processed: 0,
+                total: a.max_frames.unwrap_or(0),
+                fps: 0.0,
+                elapsed_sec: 0.0,
+                eta_sec: 0.0,
+            });
+            return Ok(VideoStats {
+                processed: 0,
+                cancelled: true,
+            });
+        }
         self.temporal.reset();
         self.depth_temporal.reset();
         self.tone_temporal.reset();
@@ -287,6 +345,9 @@ impl VideoProcessor {
         let info = reader.info.clone();
         let mut writer = VideoWriter::create(&a.output, &info, Some(&a.input), a.crf, &a.preset)?;
         let mut progress = Progress {
+            cancel,
+            callback: &mut on_progress,
+            last_emit: Instant::now(),
             started: Instant::now(),
             frames: 0,
             total: match (info.nb_frames, a.max_frames) {
@@ -301,6 +362,9 @@ impl VideoProcessor {
         let mut fits = 0;
         let mut cuts = 0;
         while a.max_frames.is_none_or(|max| read < max) {
+            if progress.cancelled() {
+                break;
+            }
             let Some(rgb) = reader.read_frame()? else {
                 break;
             };
@@ -343,8 +407,20 @@ impl VideoProcessor {
             }
             pending.push(frame);
         }
-        if let Some(start) = endpoint {
+        if let Some(start) = endpoint.filter(|_| !progress.cancelled()) {
             self.flush(&mut pending, start, None, &mut writer, &mut progress)?;
+        }
+        if progress.cancelled() {
+            drop(writer);
+            drop(reader);
+            if a.output.exists() {
+                std::fs::remove_file(&a.output)?;
+            }
+            progress.emit();
+            return Ok(VideoStats {
+                processed: progress.frames,
+                cancelled: true,
+            });
         }
         ensure!(progress.frames > 0, "video contains no decoded frames");
         writer.finish()?;
@@ -364,17 +440,55 @@ impl VideoProcessor {
             a.output.with_extension("meta.json"),
             serde_json::to_vec_pretty(&metadata)?,
         )?;
-        Ok(progress.frames)
+        progress.emit();
+        Ok(VideoStats {
+            processed: progress.frames,
+            cancelled: false,
+        })
     }
 }
-struct Progress {
+#[derive(Clone, Debug)]
+pub struct VideoProgress {
+    pub processed: usize,
+    pub total: usize,
+    pub fps: f64,
+    pub elapsed_sec: f64,
+    pub eta_sec: f64,
+}
+#[derive(Clone, Debug)]
+pub struct VideoStats {
+    pub processed: usize,
+    pub cancelled: bool,
+}
+struct Progress<'a> {
+    cancel: Option<&'a AtomicBool>,
+    callback: &'a mut dyn FnMut(VideoProgress),
+    last_emit: Instant,
     started: Instant,
     frames: usize,
     total: usize,
 }
-impl Progress {
+impl Progress<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+    fn emit(&mut self) {
+        let elapsed_sec = self.started.elapsed().as_secs_f64();
+        let fps = self.frames as f64 / elapsed_sec.max(1e-9);
+        (self.callback)(VideoProgress {
+            processed: self.frames,
+            total: self.total,
+            fps,
+            elapsed_sec,
+            eta_sec: self.total.saturating_sub(self.frames) as f64 / fps.max(1e-9),
+        });
+        self.last_emit = Instant::now();
+    }
     fn advance(&mut self) -> Result<()> {
         self.frames += 1;
+        if self.frames % 5 == 0 || self.last_emit.elapsed().as_secs_f64() >= 0.5 {
+            self.emit();
+        }
         if self.frames % 30 == 0 {
             let elapsed = self.started.elapsed().as_secs_f64();
             let fps = self.frames as f64 / elapsed.max(1e-9);
