@@ -356,3 +356,91 @@ fn encoder_failure_contains_stderr() {
         "{err}"
     );
 }
+
+#[test]
+fn progress_callback_and_cancel_remove_partial_output() {
+    use rust_aqua::video::{VideoArgs, VideoProcessor};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source.mp4");
+    let output = dir.path().join("restored.mp4");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=32x24:rate=12:duration=1.5",
+        "-c:v",
+        "libx264",
+        input.to_str().unwrap(),
+    ]);
+    let args = VideoArgs {
+        input: input.clone(),
+        output: output.clone(),
+        model: None,
+        mock_depth: true,
+        provider: "cpu".into(),
+        keyframe_interval: 4,
+        ema_alpha: 0.08,
+        depth_ema: 0.25,
+        tone_ema: 0.08,
+        depth_scale: 0.5,
+        no_interpolate: false,
+        max_gain: 4.5,
+        bluewater_protect: 0.65,
+        far_desat: 0.25,
+        far_desat_start_frac: 0.65,
+        contrast: 0.35,
+        strength: 1.,
+        chroma_denoise: 0.,
+        crf: 18,
+        preset: "ultrafast".into(),
+        max_frames: None,
+        threads: Some(2),
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let flag = AtomicBool::new(false);
+        let mut reports = Vec::new();
+        let stats = VideoProcessor::new(&args, 2)
+            .unwrap()
+            .process_with_progress(&args, Some(&flag), |p| {
+                if p.processed >= 5 {
+                    flag.store(true, Ordering::Relaxed)
+                }
+                reports.push(p);
+            })
+            .unwrap();
+        assert!(stats.cancelled);
+        assert!(stats.processed >= 5 && stats.processed < 18);
+        assert!(!output.exists());
+        assert!(!output.with_extension("meta.json").exists());
+        assert!(reports.iter().any(|p| p.processed >= 5));
+        assert!(reports.iter().all(|p| p.total == 18
+            && p.elapsed_sec >= 0.
+            && p.fps.is_finite()
+            && p.eta_sec.is_finite()));
+        let mut reports = Vec::new();
+        let stats = VideoProcessor::new(&args, 2)
+            .unwrap()
+            .process_video_with_progress(&input, &output, Some(7), None, |p| reports.push(p))
+            .unwrap();
+        assert!(!stats.cancelled);
+        assert_eq!(stats.processed, 7);
+        assert_eq!(reports.last().unwrap().processed, 7);
+        assert_eq!(decode(&output).len(), 7);
+        let pre = AtomicBool::new(true);
+        let stats = VideoProcessor::new(&args, 2)
+            .unwrap()
+            .process_video_with_progress(&input, &output, None, Some(&pre), |_| {})
+            .unwrap();
+        assert!(stats.cancelled);
+        assert_eq!(stats.processed, 0);
+        assert!(
+            output.exists(),
+            "pre-cancellation must preserve existing output"
+        );
+    });
+}
