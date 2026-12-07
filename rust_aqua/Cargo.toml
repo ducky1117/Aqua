@@ -3,7 +3,7 @@ name = "rust_aqua"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
-description = "Standalone Sea-Thru single-image restoration prototype"
+description = "Physics-based Sea-Thru underwater photo and video restoration engine"
 license = "MIT"
 
 [[bin]]
