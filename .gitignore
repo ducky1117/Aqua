@@ -6,6 +6,9 @@ __pycache__/
 build/
 dist/
 outputs/
+models/
+rust_aqua/target/
+tests/parity/golden/
 Test/
 *.mp4
 *.mov
