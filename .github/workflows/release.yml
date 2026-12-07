@@ -1,0 +1,109 @@
+name: Release (Windows)
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag to publish (e.g. v0.2.0). Leave empty to only build and upload workflow artifacts."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Build & publish Windows release
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      RELEASE_TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust_aqua -> target
+            aqua_desktop/src-tauri -> target
+
+      - name: Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Frontend syntax check
+        run: node --check aqua_desktop/frontend/app.js
+
+      - name: cargo test (rust_aqua, DirectML)
+        run: cargo test --manifest-path rust_aqua/Cargo.toml --features directml
+
+      - name: cargo test (aqua_desktop/src-tauri)
+        run: cargo test --manifest-path aqua_desktop/src-tauri/Cargo.toml
+
+      - name: Install Tauri CLI
+        working-directory: aqua_desktop
+        run: npm install
+
+      - name: Package (NSIS .exe + .msi + Portable ZIP + SHA256SUMS)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File aqua_desktop\scripts\package_windows.ps1
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aqua-studio-windows-${{ env.RELEASE_TAG }}
+          path: |
+            aqua_desktop/dist/*.exe
+            aqua_desktop/dist/*.msi
+            aqua_desktop/dist/*.zip
+            aqua_desktop/dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Aqua — Sea-Thru Studio ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            aqua_desktop/dist/*.exe
+            aqua_desktop/dist/*.msi
+            aqua_desktop/dist/*.zip
+            aqua_desktop/dist/SHA256SUMS.txt
+          body: |
+            ## Aqua — Sea-Thru Studio (Windows x64)
+
+            | Artifact | Use |
+            |---|---|
+            | `*_x64-setup.exe` | NSIS installer (per-user, recommended) |
+            | `*.msi` | MSI installer (IT / managed deployment) |
+            | `Aqua-Studio-Portable-win64.zip` | Portable — unzip and run `aqua-studio.exe` |
+            | `SHA256SUMS.txt` | Verify: `Get-FileHash -Algorithm SHA256 <file>` |
+
+            ### Requirements / 요구 사항
+            - **Windows 10/11 x64** with the WebView2 runtime (preinstalled on Windows 11).
+            - **GPU acceleration (DirectML):** any DirectX 12 capable GPU (NVIDIA / AMD / Intel). Without one the app falls back to CPU automatically.
+
+            ### Depth model / 깊이 모델 (required)
+            The ~99 MB `depth_anything_v2_small.onnx` model is **not** included in CI builds.
+            Place it at `models\depth_anything_v2_small.onnx` next to `aqua-studio.exe` (with its `.meta.json`),
+            or choose it in-app: **일괄 처리 & 설정 → 모델 파일 선택 (.onnx)**.
+
+            ### FFmpeg (Video Studio)
+            Video restoration needs `ffmpeg.exe` and `ffprobe.exe` on `PATH` (e.g. `winget install Gyan.FFmpeg`).
+            Photo Studio and Batch work without FFmpeg.

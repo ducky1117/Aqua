@@ -1,1 +1,292 @@
-<!doctype html><html><head><meta charset="utf-8"><title>Aqua Sea-Thru Studio</title></head><body>Loading Aqua Studio...</body></html>
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aqua — Sea-Thru Studio</title>
+  <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- ================= Header ================= -->
+  <header class="appbar">
+    <div class="brand">
+      <img src="assets/logo.svg" alt="" class="logo" width="22" height="22">
+      <span class="brand-name">Aqua <span class="dash">—</span> Sea-Thru Studio</span>
+      <span id="bridgeBadge" class="bridge-badge" hidden title="Tauri 런타임이 없어 브라우저 미리보기용 Mock Bridge로 동작 중입니다">Browser Preview · Mock</span>
+    </div>
+    <nav class="tabs" role="tablist" aria-label="Studio sections">
+      <button class="tab" role="tab" id="tab-photo" data-tab="photo" aria-controls="panel-photo" aria-selected="true">
+        <span class="tab-ko">사진 보정</span><span class="tab-en">Photo Studio</span>
+      </button>
+      <button class="tab" role="tab" id="tab-video" data-tab="video" aria-controls="panel-video" aria-selected="false" tabindex="-1">
+        <span class="tab-ko">영상 복원</span><span class="tab-en">Video Studio</span>
+      </button>
+      <button class="tab" role="tab" id="tab-batch" data-tab="batch" aria-controls="panel-batch" aria-selected="false" tabindex="-1">
+        <span class="tab-ko">일괄 처리 &amp; 설정</span><span class="tab-en">Batch &amp; Settings</span>
+      </button>
+    </nav>
+    <div class="pills" aria-live="polite">
+      <span id="pillProvider" class="pill" title="Inference provider">Provider …</span>
+      <span id="pillModel" class="pill" title="Depth model (ONNX)">Model …</span>
+      <span id="pillFfmpeg" class="pill" title="FFmpeg for video">FFmpeg …</span>
+    </div>
+  </header>
+
+  <!-- ================= Tab 1: Photo Studio ================= -->
+  <main id="panel-photo" class="tabpanel photo-layout" role="tabpanel" aria-labelledby="tab-photo">
+    <section class="photo-main">
+      <div class="toolbar" role="toolbar" aria-label="Photo toolbar">
+        <button id="openFilesBtn" class="btn">파일 열기</button>
+        <button id="openFolderBtn" class="btn">폴더 열기</button>
+        <select id="photoSelect" class="photo-select" aria-label="Photo list" title="discover_photos 결과">
+          <option value="">— 사진을 선택하세요 —</option>
+        </select>
+        <span class="sep"></span>
+        <button id="refitBtn" class="btn" disabled title="깊이 + 물리 피팅을 다시 계산 (refit: true)">깊이 재추정</button>
+        <button id="depthToggle" class="btn toggle" aria-pressed="false" disabled title="오른쪽 패널을 깊이 맵(depth_jpeg_b64)으로 전환">깊이 맵 보기</button>
+        <button id="zoomToggle" class="btn toggle" aria-pressed="false" disabled title="맞춤 / 100% 확대 전환">맞춤</button>
+        <span class="grow"></span>
+        <button id="saveFullBtn" class="btn primary" disabled title="풀해상도로 렌더링하여 저장">풀해상도 저장</button>
+      </div>
+
+      <div id="filmstrip" class="filmstrip" role="listbox" aria-label="Filmstrip"></div>
+
+      <div id="viewport" class="viewport fit" tabindex="0"
+           aria-label="Before/After 커튼 비교. 좌우 화살표 키로 분할선을 이동, 더블클릭으로 50% 초기화.">
+        <div id="stage" class="stage" data-component="curtain-slider">
+          <img id="beforeImg" class="layer before" alt="Original" draggable="false">
+          <div id="afterClip" class="layer after-clip">
+            <img id="afterImg" class="layer after" alt="Sea-Thru restored" draggable="false">
+          </div>
+          <div id="curtainDivider" class="divider" role="slider" aria-label="Before/After curtain position"
+               aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="-1">
+            <div class="handle"><span>&#x2039;</span><span>&#x203A;</span></div>
+          </div>
+          <span class="corner left">Original</span>
+          <span id="afterLabel" class="corner right">Sea-Thru</span>
+        </div>
+        <span id="latencyBadge" class="latency" hidden>– ms</span>
+        <div id="emptyState" class="empty">
+          <div class="empty-icon" aria-hidden="true"></div>
+          <p><strong>사진을 열어 시작하세요</strong></p>
+          <p class="muted">파일 열기 / 폴더 열기 · RAW (ORF, DNG, CR3, NEF, ARW) &amp; JPG/PNG</p>
+        </div>
+        <div id="busyOverlay" class="busy" hidden>
+          <div class="spinner"></div>
+          <div id="busyText">깊이 추정 &amp; 물리 피팅 중…</div>
+        </div>
+      </div>
+    </section>
+
+    <aside class="inspector" aria-label="Inspector">
+      <section class="card preset-card">
+        <h3>프리셋 <small>Presets</small></h3>
+        <div class="preset-bar">
+          <select id="presetSelect" aria-label="Preset"><option value="">프리셋 선택…</option></select>
+          <button id="presetSaveBtn" class="btn" title="현재 슬라이더 값을 프리셋으로 저장">저장</button>
+          <button id="presetDeleteBtn" class="btn danger" title="선택한 사용자 프리셋 삭제" disabled>삭제</button>
+        </div>
+        <button id="resetBtn" class="btn wide">기본값 초기화</button>
+      </section>
+
+      <details class="card group" open>
+        <summary>블루워터 &amp; 원거리 보호 <small>Bluewater / Far-field</small></summary>
+        <div class="rows">
+          <div class="row" data-param="bluewater_protect"><label for="p_bluewater_protect">블루워터 보호 <code>bluewater_protect</code></label>
+            <input type="range" id="p_bluewater_protect" min="0" max="1" step="0.01"><output for="p_bluewater_protect"></output></div>
+          <div class="row" data-param="far_desat_strength"><label for="p_far_desat_strength">원거리 채도 억제 <code>far_desat_strength</code></label>
+            <input type="range" id="p_far_desat_strength" min="0" max="1" step="0.01"><output for="p_far_desat_strength"></output></div>
+          <div class="row" data-param="far_desat_start_frac"><label for="p_far_desat_start_frac">억제 시작 깊이 <code>far_desat_start_frac</code></label>
+            <input type="range" id="p_far_desat_start_frac" min="0.2" max="0.95" step="0.01"><output for="p_far_desat_start_frac"></output></div>
+          <div class="row" data-param="max_gain"><label for="p_max_gain">최대 게인 <code>max_gain</code></label>
+            <input type="range" id="p_max_gain" min="1" max="20" step="0.1"><output for="p_max_gain"></output></div>
+          <div class="row" data-param="z_clip"><label for="p_z_clip"><input type="checkbox" id="p_z_clip_on" aria-label="z_clip 사용"> 깊이 클립 <code>z_clip</code></label>
+            <input type="range" id="p_z_clip" min="2" max="12" step="0.1"><output for="p_z_clip"></output></div>
+          <div class="row check" data-param="auto_z_clip"><label for="p_auto_z_clip"><input type="checkbox" id="p_auto_z_clip"> 자동 깊이 클립 <code>auto_z_clip</code></label></div>
+        </div>
+      </details>
+
+      <details class="card group" open>
+        <summary>색감 &amp; 톤 <small>Color &amp; Tone</small></summary>
+        <div class="rows">
+          <div class="row" data-param="wb_mode"><label for="p_wb_mode">화이트밸런스 <code>wb_mode</code></label>
+            <select id="p_wb_mode">
+              <option value="gray_world">gray_world</option>
+              <option value="percentile">percentile</option>
+              <option value="none">none</option>
+            </select></div>
+          <div class="row" data-param="contrast_strength"><label for="p_contrast_strength">대비 <code>contrast_strength</code></label>
+            <input type="range" id="p_contrast_strength" min="0" max="1" step="0.01"><output for="p_contrast_strength"></output></div>
+          <div class="row" data-param="camera_matrix_weight"><label for="p_camera_matrix_weight">카메라 매트릭스 <code>camera_matrix_weight</code></label>
+            <input type="range" id="p_camera_matrix_weight" min="0" max="1" step="0.01"><output for="p_camera_matrix_weight"></output></div>
+          <div class="row" data-param="chroma_denoise_strength"><label for="p_chroma_denoise_strength">색 노이즈 제거 <code>chroma_denoise_strength</code></label>
+            <input type="range" id="p_chroma_denoise_strength" min="0" max="15" step="0.1"><output for="p_chroma_denoise_strength"></output></div>
+          <div class="row" data-param="strength"><label for="p_strength">복원 강도 <code>strength</code></label>
+            <input type="range" id="p_strength" min="0" max="1" step="0.01"><output for="p_strength"></output></div>
+          <div class="row" data-param="near_preserve_z"><label for="p_near_preserve_z">근거리 보존 <code>near_preserve_z</code></label>
+            <input type="range" id="p_near_preserve_z" min="0" max="5" step="0.05"><output for="p_near_preserve_z"></output></div>
+        </div>
+      </details>
+
+      <section class="card telemetry">
+        <h3>물리 텔레메트리 <small>Physics Telemetry</small></h3>
+        <dl class="stats">
+          <dt>해상도</dt><dd id="telResolution">–</dd>
+          <dt>Provider</dt><dd id="telProvider">–</dd>
+          <dt>로드</dt><dd id="telLoad">–</dd>
+          <dt>깊이 / 피팅</dt><dd id="telFit">–</dd>
+          <dt>렌더</dt><dd id="telRender">–</dd>
+          <dt>gain_cap_fraction</dt><dd id="telGainCap">–</dd>
+          <dt>water_mask_mean</dt><dd id="telWaterMask">–</dd>
+        </dl>
+        <table class="phys">
+          <thead><tr><th></th><th>B<sub>∞</sub></th><th>β<sub>B</sub></th><th>Atten RMSE</th></tr></thead>
+          <tbody id="telPhysics"><tr><td colspan="4" class="muted">사진이 로드되지 않았습니다</td></tr></tbody>
+        </table>
+      </section>
+    </aside>
+  </main>
+
+  <!-- ================= Tab 2: Video Studio ================= -->
+  <main id="panel-video" class="tabpanel video-layout" role="tabpanel" aria-labelledby="tab-video" hidden>
+    <section class="video-left">
+      <section class="card">
+        <h3>입력 / 출력 <small>Input / Output</small></h3>
+        <div class="field-row">
+          <button id="videoPickBtn" class="btn">영상 선택</button>
+          <input id="videoInputPath" class="path" readonly placeholder="입력 영상 (.mp4 / .mov)">
+        </div>
+        <dl id="videoProbe" class="stats probe">
+          <dt>해상도</dt><dd id="probeRes">–</dd>
+          <dt>FPS</dt><dd id="probeFps">–</dd>
+          <dt>프레임</dt><dd id="probeFrames">–</dd>
+          <dt>길이</dt><dd id="probeDuration">–</dd>
+          <dt>오디오</dt><dd id="probeAudio">–</dd>
+          <dt>색공간</dt><dd id="probeColor">–</dd>
+        </dl>
+        <div class="field-row">
+          <button id="videoOutBtn" class="btn">출력 경로</button>
+          <input id="videoOutputPath" class="path" placeholder="<stem>_seathru.mp4">
+        </div>
+      </section>
+
+      <section class="card">
+        <h3>복원 설정 <small>Restoration</small></h3>
+        <div class="grid-form">
+          <label for="v_provider">Provider</label>
+          <select id="v_provider"><option value="directml">directml</option><option value="cpu">cpu</option><option value="auto">auto</option></select>
+          <label for="v_keyframe_interval">keyframe_interval</label><input id="v_keyframe_interval" type="number" min="1" max="300" step="1" value="15">
+          <label for="v_ema_alpha">ema_alpha</label><input id="v_ema_alpha" type="number" min="0" max="1" step="0.01" value="0.08">
+          <label for="v_depth_ema">depth_ema</label><input id="v_depth_ema" type="number" min="0" max="1" step="0.01" value="0.25">
+          <label for="v_tone_ema">tone_ema</label><input id="v_tone_ema" type="number" min="0" max="1" step="0.01" value="0.08">
+          <label for="v_depth_scale">depth_scale</label><input id="v_depth_scale" type="number" min="0.1" max="1" step="0.05" value="0.5">
+          <label for="v_interpolate">interpolate</label><input id="v_interpolate" type="checkbox" checked>
+          <label for="v_max_gain">max_gain</label><input id="v_max_gain" type="number" min="1" max="20" step="0.1" value="4.5">
+          <label for="v_bluewater_protect">bluewater_protect</label><input id="v_bluewater_protect" type="number" min="0" max="1" step="0.01" value="0.65">
+          <label for="v_contrast">contrast</label><input id="v_contrast" type="number" min="0" max="1" step="0.01" value="0.35">
+          <label for="v_chroma_denoise">chroma_denoise</label><input id="v_chroma_denoise" type="number" min="0" max="15" step="0.1" value="4.0">
+          <label for="v_crf">crf</label><input id="v_crf" type="number" min="0" max="51" step="1" value="18">
+          <label for="v_preset">preset</label>
+          <select id="v_preset"><option value="fast">fast</option><option value="medium">medium</option><option value="veryfast">veryfast</option></select>
+        </div>
+        <div class="actions">
+          <button id="videoPreviewBtn" class="btn" disabled>10초 미리보기 테스트</button>
+          <button id="videoFullBtn" class="btn primary" disabled>전체 영상 복원 시작</button>
+          <button id="videoCancelBtn" class="btn danger" disabled>취소</button>
+        </div>
+      </section>
+
+      <section class="card progress-card">
+        <h3>진행 상황 <small>Progress</small> <span id="videoStatus" class="status idle">대기</span></h3>
+        <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="videoProgress">
+          <div class="bar" id="videoBar"></div><span class="pct" id="videoPct">0%</span>
+        </div>
+        <dl class="stats compact">
+          <dt>프레임</dt><dd id="videoFrames">0 / 0</dd>
+          <dt>속도</dt><dd id="videoFps">– fps</dd>
+          <dt>경과</dt><dd id="videoElapsed">–</dd>
+          <dt>남은 시간</dt><dd id="videoEta">–</dd>
+        </dl>
+        <p id="videoMessage" class="muted small"></p>
+      </section>
+    </section>
+
+    <section class="video-right card">
+      <h3>비교 플레이어 <small>Original vs Restored</small>
+        <button id="videoRevealBtn" class="btn small" disabled>폴더에서 열기</button>
+      </h3>
+      <div class="video-compare" data-component="sync-video-player">
+        <figure><figcaption>Original</figcaption><video id="videoOriginal" preload="metadata" muted playsinline></video></figure>
+        <figure><figcaption>Sea-Thru</figcaption><video id="videoRestored" preload="metadata" muted playsinline></video></figure>
+      </div>
+      <div class="transport">
+        <button id="videoPlayBtn" class="btn" disabled aria-label="Play/Pause">▶ 재생</button>
+        <input id="videoScrub" type="range" min="0" max="1000" value="0" step="1" disabled aria-label="Timeline">
+        <span id="videoTime" class="mono">0:00 / 0:00</span>
+      </div>
+    </section>
+  </main>
+
+  <!-- ================= Tab 3: Batch & Settings ================= -->
+  <main id="panel-batch" class="tabpanel batch-layout" role="tabpanel" aria-labelledby="tab-batch" hidden>
+    <section class="card batch-card">
+      <h3>RAW 사진 일괄 복원 <small>Batch Photo Queue</small></h3>
+      <div class="toolbar">
+        <button id="batchAddBtn" class="btn">사진 여러 장 추가</button>
+        <button id="batchClearBtn" class="btn">목록 비우기</button>
+        <button id="batchOutBtn" class="btn">출력 폴더 선택</button>
+        <input id="batchOutDir" class="path" readonly placeholder="출력 폴더">
+      </div>
+      <div class="toolbar">
+        <label for="batchFormat">형식</label>
+        <select id="batchFormat"><option value="jpg">jpg</option><option value="png">png</option></select>
+        <label for="batchParamsSource">파라미터</label>
+        <select id="batchParamsSource"><option value="__current__">현재 Photo Studio 값</option></select>
+        <span class="grow"></span>
+        <button id="batchStartBtn" class="btn primary" disabled>일괄 복원 시작</button>
+        <button id="batchCancelBtn" class="btn danger" disabled>취소</button>
+        <button id="batchRevealBtn" class="btn" disabled>출력 폴더 열기</button>
+      </div>
+      <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="batchProgress">
+        <div class="bar" id="batchBar"></div><span class="pct" id="batchPct">0%</span>
+      </div>
+      <ol id="batchQueue" class="queue"><li class="muted">대기열이 비어 있습니다</li></ol>
+      <h4>완료 로그</h4>
+      <ol id="batchLog" class="log"></ol>
+    </section>
+
+    <section class="settings-col">
+      <section class="card">
+        <h3>모델 설정 <small>Depth Model</small></h3>
+        <div class="field-row">
+          <input id="modelPath" class="path" readonly placeholder="depth_anything_v2_small.onnx">
+        </div>
+        <button id="modelPickBtn" class="btn wide">모델 파일 선택 (.onnx)</button>
+        <label class="check-line"><input type="checkbox" id="mockDepth"> Mock depth (모델 없이 UI 테스트)</label>
+        <label class="check-line">Photo provider
+          <select id="photoProvider"><option value="auto">auto</option><option value="directml">directml</option><option value="cpu">cpu</option></select>
+        </label>
+      </section>
+      <section class="card">
+        <h3>시스템 진단 <small>Diagnostics</small></h3>
+        <dl class="stats" id="diagList">
+          <dt>버전</dt><dd id="diagVersion">–</dd>
+          <dt>DirectML</dt><dd id="diagDml">–</dd>
+          <dt>Provider</dt><dd id="diagProvider">–</dd>
+          <dt>FFmpeg</dt><dd id="diagFfmpeg">–</dd>
+          <dt>모델</dt><dd id="diagModel">–</dd>
+          <dt>프리셋 폴더</dt><dd id="diagPresets">–</dd>
+        </dl>
+        <div class="actions">
+          <button id="openPresetsBtn" class="btn">프리셋 폴더 열기</button>
+          <button id="refreshInfoBtn" class="btn">새로고침</button>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>
