@@ -1,0 +1,17 @@
+{
+  "name": "aqua-desktop",
+  "private": true,
+  "version": "0.2.0",
+  "description": "Aqua — Sea-Thru Studio desktop app (Tauri v2, zero-build vanilla frontend)",
+  "license": "UNLICENSED",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "check": "node --check frontend/app.js",
+    "package:win": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows.ps1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}
