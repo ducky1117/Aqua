@@ -367,3 +367,58 @@ fn finish_modes_and_fast_chroma_are_finite() {
     let out = postprocess::fast_guided_chroma(&y, &src, 6);
     assert!(out.data.iter().all(|&v| (v - 0.4).abs() < 1e-5));
 }
+
+#[test]
+fn parallel_lm_is_bit_identical() {
+    let z = range(16, 12);
+    let src = Image::new(
+        16,
+        12,
+        3,
+        z.data
+            .iter()
+            .flat_map(|&z| {
+                [
+                    0.13 * (1.0 - (-0.4 * z).exp()) + 0.01,
+                    0.25 * (1.0 - (-0.2 * z).exp()) + 0.02,
+                    0.35 * (1.0 - (-0.3 * z).exp()) + 0.03,
+                ]
+            })
+            .collect(),
+    )
+    .unwrap();
+    let illum = Image::new(
+        16,
+        12,
+        3,
+        z.data
+            .iter()
+            .flat_map(|&z| [(-0.3 * z).exp(), (-0.15 * z).exp(), (-0.08 * z).exp()])
+            .collect(),
+    )
+    .unwrap();
+    let fit = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| {
+                let samples = backscatter::sample_dark_pixels(&src, &z).unwrap();
+                let bs = backscatter::fit_backscatter(&samples).unwrap();
+                let at = attenuation::fit_attenuation(&illum, &z).unwrap();
+                let mut bits = Vec::new();
+                for p in bs {
+                    bits.extend(
+                        [p.b_inf, p.beta_b, p.j_prime, p.beta_d_prime, p.rmse].map(f64::to_bits),
+                    );
+                }
+                for p in at {
+                    bits.extend([p.a, p.b, p.c, p.d, p.rmse].map(f64::to_bits));
+                }
+                (bits, samples)
+            })
+    };
+    let one = fit(1);
+    assert_eq!(one, fit(4));
+    assert_eq!(one, fit(8));
+}

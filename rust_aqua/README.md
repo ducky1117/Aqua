@@ -1,6 +1,6 @@
 # aqua-rs
 
-Standalone Rust single-image Sea-Thru v0.1 prototype. The library exposes the five
+Standalone Rust image and video Sea-Thru restoration. The library exposes the five
 stages; the `aqua-rs` binary loads an image, estimates range, restores it, and writes
 PNG/JPEG output. No Python process is used by the binary or Rust tests.
 
@@ -23,10 +23,65 @@ Cargo's cache. `Cargo.lock` records tested versions. Copy/distribute the runtime
 libraries produced by `ort` with the executable if the selected target uses DLLs.
 
 Optional `--features directml` / `--features cuda` expose `--provider directml` /
-`--provider cuda`. CPU is the default. These features compile on Windows; actual
+`--provider cuda`. CPU is the image default; `auto` is the video default. These features compile on Windows; actual
 GPU execution needs the corresponding ONNX Runtime provider and driver libraries.
 An unavailable requested provider returns an error rather than silently selecting
 CPU. No GPU inference was performed during validation.
+
+## Video (Windows FFmpeg pipes)
+
+Install FFmpeg and FFprobe on PATH, including the `libx264` encoder. Build the
+DirectML variant for Windows GPU benchmarks:
+
+```powershell
+$env:Path = "$env:USERPROFILE\.cargo\bin;" + $env:Path
+cargo build --release --manifest-path rust_aqua/Cargo.toml --features directml
+cargo test --manifest-path rust_aqua/Cargo.toml --features directml
+rust_aqua/target/release/aqua-rs.exe video dive.mp4 -o restored.mp4 --model models/depth_anything_v2_small.onnx --provider directml --threads 8
+rust_aqua/target/release/aqua-rs.exe video test.mp4 -o restored.mp4 --mock-depth --max-frames 30
+```
+
+```text
+aqua-rs video INPUT -o OUTPUT
+  --model ONNX | --mock-depth
+  [--provider auto|directml|cuda|cpu] [--threads N]
+  [--keyframe-interval 15] [--ema-alpha 0.08] [--depth-ema 0.25]
+  [--tone-ema 0.08] [--depth-scale 0.5] [--no-interpolate]
+  [--max-gain 4.5] [--bluewater-protect 0.65]
+  [--far-desat 0.25] [--far-desat-start-frac 0.65]
+  [--contrast 0.35] [--strength 1.0] [--chroma-denoise 4.0]
+  [--crf 18] [--preset fast] [--max-frames N]
+```
+
+`auto` tries DirectML when that feature is compiled in, prints a brief failure
+notice if session creation fails, and falls back to CPU. Explicit GPU requests
+fail if unavailable. Both commands report the selected provider; image stage
+`meta.json` and video's adjacent `OUTPUT.meta.json` record it. Mock tests use no GPU.
+The `ort` build downloads its feature-matched runtime; distribute any runtime DLLs
+present beside the built executable together with it. DirectML requires the
+Windows graphics runtime and a supported device driver.
+On this Windows MSVC build, ONNX Runtime links statically and `ort` places a
+`DirectML.dll` symbolic link beside the executable, pointing to its downloaded
+DirectML 1.15.4 redistributable. Copy the actual DLL contents when distributing
+the executable; a link into the local Cargo/runtime cache is not portable.
+
+Video retains at most one keyframe interval of full-size RGB/depth frames plus
+the incoming endpoint. Fits use a maximum dimension of 640 pixels and deterministic
+Rayon-parallel LM trials. One ONNX session is loaded per video. Depth is calibrated
+at the scaled size before bilinear upsampling, then smoothed with motion-aware EMA.
+Physical parameters and subject-aware tone statistics use EMA and endpoint
+interpolation. The attenuation envelope enforces effective R >= G >= B at every
+pixel, including interpolated parameters. Scene cuts flush the pending segment
+without blending; EOF and `--max-frames` hold the final endpoint without extrapolation.
+`--no-interpolate` holds each segment's start parameters and tone; EMA still applies.
+
+Decode uses presentation-timestamp passthrough so nonzero-start stream copies do
+not duplicate leading frames. Encoding uses H.264 yuv420p (even dimensions required),
+copies optional source audio with `-shortest`, and writes BT.709 frame and stream
+tags for BT.709 or unspecified sources. Other declared source color tags are retained.
+The output is constant frame rate using the source's average FPS; variable-rate
+timestamp preservation is outside this RGB24 interface. Progress is flushed every
+30 frames. Early stops and failures close and reap both FFmpeg processes.
 
 ## CLI and fixture interchange
 

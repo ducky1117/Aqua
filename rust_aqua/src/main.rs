@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, path::PathBuf, time::Instant};
 #[command(
     name = "aqua-rs",
     version,
-    about = "Standalone multi-core Sea-Thru image restoration"
+    about = "Standalone multi-core Sea-Thru image and video restoration"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -16,6 +16,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Image(ImageArgs),
+    Video(rust_aqua::video::VideoArgs),
 }
 #[derive(Args)]
 struct ImageArgs {
@@ -64,7 +65,7 @@ struct ImageArgs {
     wb_mode: String,
     #[arg(long)]
     threads: Option<usize>,
-    #[arg(long,default_value="cpu",value_parser=["cpu","directml","cuda"])]
+    #[arg(long,default_value="cpu",value_parser=["auto","cpu","directml","cuda"])]
     provider: String,
 }
 fn parse_matrix(s: &str) -> Result<Option<[[f32; 3]; 3]>> {
@@ -193,21 +194,25 @@ fn process(a: &ImageArgs, cfg: &Config, threads: usize) -> Result<()> {
     timings.insert("load", t.elapsed().as_secs_f64());
     let t = Instant::now();
     let (w, h) = (linear.w, linear.h);
+    let mut active_provider = if a.mock_depth {
+        "mock".to_owned()
+    } else {
+        "input-depth".to_owned()
+    };
     let depth = if let Some(path) = &a.input_depth {
         npy::read(path)?
     } else if a.mock_depth {
         depth::mock_depth(w, h)?
     } else {
-        depth::infer(
+        let mut session = depth::DepthSession::load(
             a.model
                 .as_deref()
                 .context("provide --model, --mock-depth, or --input-depth")?,
-            &preview,
-            w,
-            h,
             threads,
             &a.provider,
-        )?
+        )?;
+        active_provider = session.provider.clone();
+        session.infer(&preview, w, h)?
     };
     ensure!(
         depth.c == 1 && depth.same_size(&linear),
@@ -274,21 +279,23 @@ fn process(a: &ImageArgs, cfg: &Config, threads: usize) -> Result<()> {
                 serde_json::json!({"file":format!("{name}.png"),"dtype":"uint8","shape":[h,w,3]}),
             );
         }
-        let meta = serde_json::json!({"contract_version":1,"reference":"v0.1-python-ref","producer":"rust","input":a.input,"width":w,"height":h,"timings_sec":timings,"config":cfg,"camera_matrix":camera_matrix,"backscatter_params":bs,"atten_params":atten,"diagnostics":{"gain_cap_fraction":gain_cap_fraction,"water_mask_mean":mask.data.iter().map(|&v|v as f64).sum::<f64>()/(w*h) as f64},"depth_source":if a.input_depth.is_some(){"input-depth"}else if a.mock_depth{"mock://linear-gradient"}else{"onnx"},"arrays":arrays});
+        let meta = serde_json::json!({"contract_version":1,"reference":"v0.1-python-ref","producer":"rust","input":a.input,"width":w,"height":h,"timings_sec":timings,"config":cfg,"camera_matrix":camera_matrix,"backscatter_params":bs,"atten_params":atten,"diagnostics":{"gain_cap_fraction":gain_cap_fraction,"water_mask_mean":mask.data.iter().map(|&v|v as f64).sum::<f64>()/(w*h) as f64},"provider":active_provider,"depth_source":if a.input_depth.is_some(){"input-depth"}else if a.mock_depth{"mock://linear-gradient"}else{"onnx"},"arrays":arrays});
         std::fs::write(dir.join("meta.json"), serde_json::to_vec_pretty(&meta)?)?;
     }
     println!(
-        "{}x{} restored in {:.3}s -> {}",
+        "{}x{} restored in {:.3}s -> {} | provider={}",
         w,
         h,
         timings["total"],
-        a.output.display()
+        a.output.display(),
+        active_provider
     );
     Ok(())
 }
 fn main() -> std::process::ExitCode {
     let result = match Cli::parse().command {
         Command::Image(a) => run(a),
+        Command::Video(a) => rust_aqua::video::run(a),
     };
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,

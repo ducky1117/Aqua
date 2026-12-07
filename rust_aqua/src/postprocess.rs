@@ -114,6 +114,38 @@ pub fn chroma_denoise(rgb: &mut [u8], w: usize, h: usize, strength: f32) {
         }
     });
 }
+pub use crate::temporal::ToneStats;
+/// Subject-aware video tone anchors, estimated in linear light.
+pub fn estimate_tone_stats(recovered: &Image, mask: &Image) -> ToneStats {
+    let mut img = recovered.clone();
+    img.data.iter_mut().for_each(|v| *v = v.max(0.0));
+    let subjects: Vec<bool> = sample(&mask.data).iter().map(|&v| v < 0.5).collect();
+    let use_subject =
+        subjects.iter().filter(|&&v| v).count() as f32 >= 0.15 * subjects.len() as f32;
+    let selected = |v: &[f32]| -> Vec<f32> {
+        sample(v)
+            .into_iter()
+            .zip(&subjects)
+            .filter_map(|(v, &keep)| (!use_subject || keep).then_some(v))
+            .collect()
+    };
+    let means: [f32; 3] = std::array::from_fn(|c| trimmed(&selected(&img.channel(c))).max(1e-6));
+    let target = means.iter().sum::<f32>() / 3.0;
+    let scales = means.map(|v| (target / v).clamp(0.55, 2.2));
+    img.data.chunks_exact_mut(3).for_each(|p| {
+        for c in 0..3 {
+            p[c] *= scales[c];
+        }
+    });
+    let mut lum = luma(&img);
+    let bp = percentile(&selected(&lum.data), 0.5) as f32 * 0.85;
+    lum.data.iter_mut().for_each(|v| *v = (*v - bp).max(0.0));
+    ToneStats {
+        wb_scales: scales,
+        bp_y: bp,
+        p_hi: (percentile(&sample(&lum.data), 99.0) as f32).max(1e-5),
+    }
+}
 pub fn photo_finish(
     recovered: &Image,
     depth: &Image,
@@ -122,62 +154,88 @@ pub fn photo_finish(
     camera: Option<[[f32; 3]; 3]>,
     cfg: &Config,
 ) -> Vec<u8> {
+    photo_finish_with_tone(recovered, depth, mask, preview, camera, cfg, None)
+}
+pub fn photo_finish_with_tone(
+    recovered: &Image,
+    depth: &Image,
+    mask: &Image,
+    preview: &[u8],
+    camera: Option<[[f32; 3]; 3]>,
+    cfg: &Config,
+    tone_stats: Option<&ToneStats>,
+) -> Vec<u8> {
     let mut img = recovered.clone();
     for v in &mut img.data {
         *v = v.max(0.0);
     }
-    let water = sample(&mask.data);
-    let subjects: Vec<bool> = water.iter().map(|&v| v < 0.5).collect();
-    let use_subject =
-        subjects.iter().filter(|&&v| v).count() as f64 >= 0.15 * subjects.len() as f64;
-    let subject_sample = |v: &[f32]| {
-        let s = sample(v);
-        if use_subject {
-            s.into_iter()
-                .zip(&subjects)
-                .filter_map(|(v, &keep)| keep.then_some(v))
-                .collect()
-        } else {
-            s
-        }
-    };
-    match cfg.wb_mode.as_str() {
-        "gray_world" => {
-            let means: [f32; 3] =
-                std::array::from_fn(|c| trimmed(&subject_sample(&img.channel(c))).max(1e-6));
-            let target = means.iter().sum::<f32>() / 3.0;
-            let scales = means.map(|v| (target / v).clamp(0.25, 4.0));
-            img.data.par_chunks_mut(3).for_each(|p| {
-                for c in 0..3 {
-                    p[c] *= scales[c];
-                }
-            });
-            matrix(&mut img, camera, cfg.camera_matrix_weight);
-            let lum = luma(&img);
-            let bp = percentile(&subject_sample(&lum.data), 0.5) as f32 * 0.85;
-            if bp > 0.0 {
-                remove_black_point(&mut img, bp);
-            }
-            let hi = percentile(&sample(&luma(&img).data), 99.0).max(1e-5) as f32;
-            img.data.par_iter_mut().for_each(|v| *v *= 0.88 / hi);
-        }
-        "percentile" => {
+    if let Some(ts) = tone_stats {
+        img.data.par_chunks_mut(3).for_each(|p| {
             for c in 0..3 {
-                let s = sample(&img.channel(c));
-                let lo = percentile(&s, 0.5) as f32;
-                let hi = percentile(&s, 99.5) as f32;
-                let span = (hi - lo).max(1e-5);
-                for p in img.data.chunks_mut(3) {
-                    p[c] = ((p[c] - lo) / span).max(0.0);
-                }
+                p[c] *= ts.wb_scales[c];
             }
-            matrix(&mut img, camera, cfg.camera_matrix_weight);
+        });
+        matrix(&mut img, camera, cfg.camera_matrix_weight);
+        if ts.bp_y > 0.0 {
+            remove_black_point(&mut img, ts.bp_y);
         }
-        _ => {
-            matrix(&mut img, camera, cfg.camera_matrix_weight);
-            let hi = percentile(&sample(&img.data), 99.5).max(1e-5) as f32;
-            for v in &mut img.data {
-                *v /= hi;
+        img.data
+            .par_iter_mut()
+            .for_each(|v| *v *= 0.88 / ts.p_hi.max(1e-5));
+    } else {
+        let water = sample(&mask.data);
+        let subjects: Vec<bool> = water.iter().map(|&v| v < 0.5).collect();
+        let use_subject =
+            subjects.iter().filter(|&&v| v).count() as f64 >= 0.15 * subjects.len() as f64;
+        let subject_sample = |v: &[f32]| {
+            let s = sample(v);
+            if use_subject {
+                s.into_iter()
+                    .zip(&subjects)
+                    .filter_map(|(v, &keep)| keep.then_some(v))
+                    .collect()
+            } else {
+                s
+            }
+        };
+        match cfg.wb_mode.as_str() {
+            "gray_world" => {
+                let means: [f32; 3] =
+                    std::array::from_fn(|c| trimmed(&subject_sample(&img.channel(c))).max(1e-6));
+                let target = means.iter().sum::<f32>() / 3.0;
+                let scales = means.map(|v| (target / v).clamp(0.25, 4.0));
+                img.data.par_chunks_mut(3).for_each(|p| {
+                    for c in 0..3 {
+                        p[c] *= scales[c];
+                    }
+                });
+                matrix(&mut img, camera, cfg.camera_matrix_weight);
+                let lum = luma(&img);
+                let bp = percentile(&subject_sample(&lum.data), 0.5) as f32 * 0.85;
+                if bp > 0.0 {
+                    remove_black_point(&mut img, bp);
+                }
+                let hi = percentile(&sample(&luma(&img).data), 99.0).max(1e-5) as f32;
+                img.data.par_iter_mut().for_each(|v| *v *= 0.88 / hi);
+            }
+            "percentile" => {
+                for c in 0..3 {
+                    let s = sample(&img.channel(c));
+                    let lo = percentile(&s, 0.5) as f32;
+                    let hi = percentile(&s, 99.5) as f32;
+                    let span = (hi - lo).max(1e-5);
+                    for p in img.data.chunks_mut(3) {
+                        p[c] = ((p[c] - lo) / span).max(0.0);
+                    }
+                }
+                matrix(&mut img, camera, cfg.camera_matrix_weight);
+            }
+            _ => {
+                matrix(&mut img, camera, cfg.camera_matrix_weight);
+                let hi = percentile(&sample(&img.data), 99.5).max(1e-5) as f32;
+                for v in &mut img.data {
+                    *v /= hi;
+                }
             }
         }
     }

@@ -73,65 +73,72 @@ pub fn fit_attenuation(illum: &Image, depth: &Image) -> Result<Params> {
     unique.dedup();
     let degenerate =
         unique.len() < 4 || ((hiz - loz) as f64) < 0.02 * percentile(&z, 50.0).max(0.1);
-    let mut fitted = Vec::new();
-    for c in 0..3 {
-        let exposure: Vec<f32> = valid.iter().map(|&i| illum.data[3 * i + c]).collect();
-        let reference = percentile(&exposure, 98.0).max(1e-4);
-        let ys: Vec<f64> = ids
-            .iter()
-            .map(|&i| {
-                (-(exposure[i] as f64 / reference).clamp(1e-4, 1.0).ln() / z[i] as f64)
-                    .clamp(0.0, 6.0)
-            })
-            .collect();
-        let med = percentile(&ys.iter().map(|&v| v as f32).collect::<Vec<_>>(), 50.0);
-        let residual = |p: &[f64; 4]| {
-            ids.iter()
-                .zip(&ys)
-                .map(|(&i, &y)| model(z[i] as f64, p) - y)
-                .collect::<Vec<_>>()
-        };
-        let mut best = [med, 0.0, 0.0, 0.0];
-        let mut loss = f64::INFINITY;
-        if !degenerate {
-            for trial in 0..8 {
-                let mut start = if trial == 0 {
-                    [med * 0.7, -0.3, med * 0.3, -0.05]
-                } else {
-                    [
-                        rng.random_range(0.01..2.5),
-                        rng.random_range(-2.0..-0.01),
-                        rng.random_range(0.01..1.5),
-                        rng.random_range(-1.0..-0.001),
-                    ]
-                };
-                let lo = [0.0, -5.0, 0.0, -5.0];
-                let hi = [5.0, 0.0, 5.0, 0.0];
-                for j in 0..4 {
-                    start[j] = start[j].clamp(lo[j] + 1e-5, hi[j] - 1e-5);
-                }
-                let p = lm::fit(start, lo, hi, 0.1, residual);
-                let r = residual(&p);
-                let l = r.iter().map(|v| v * v).sum::<f64>() / r.len() as f64;
-                if l < loss {
-                    best = p;
-                    loss = l;
-                }
+    let fitted: Vec<_> = (0..3usize)
+        .into_par_iter()
+        .map(|c| {
+            let exposure: Vec<f32> = valid.iter().map(|&i| illum.data[3 * i + c]).collect();
+            let reference = percentile(&exposure, 98.0).max(1e-4);
+            let ys: Vec<f64> = ids
+                .iter()
+                .map(|&i| {
+                    (-(exposure[i] as f64 / reference).clamp(1e-4, 1.0).ln() / z[i] as f64)
+                        .clamp(0.0, 6.0)
+                })
+                .collect();
+            let med = percentile(&ys.iter().map(|&v| v as f32).collect::<Vec<_>>(), 50.0);
+            let residual = |p: &[f64; 4]| {
+                ids.iter()
+                    .zip(&ys)
+                    .map(|(&i, &y)| model(z[i] as f64, p) - y)
+                    .collect::<Vec<_>>()
+            };
+            let mut best = [med, 0.0, 0.0, 0.0];
+            let mut loss = f64::INFINITY;
+            if !degenerate {
+                let winner = (0..8usize)
+                    .into_par_iter()
+                    .map(|trial| {
+                        let mut rng =
+                            ChaCha8Rng::seed_from_u64(42 ^ ((c as u64) << 16) ^ trial as u64);
+                        let mut start = if trial == 0 {
+                            [med * 0.7, -0.3, med * 0.3, -0.05]
+                        } else {
+                            [
+                                rng.random_range(0.01..2.5),
+                                rng.random_range(-2.0..-0.01),
+                                rng.random_range(0.01..1.5),
+                                rng.random_range(-1.0..-0.001),
+                            ]
+                        };
+                        let lo = [0.0, -5.0, 0.0, -5.0];
+                        let hi = [5.0, 0.0, 5.0, 0.0];
+                        for j in 0..4 {
+                            start[j] = start[j].clamp(lo[j] + 1e-5, hi[j] - 1e-5);
+                        }
+                        let p = lm::fit(start, lo, hi, 0.1, residual);
+                        let r = residual(&p);
+                        let l = r.iter().map(|v| v * v).sum::<f64>() / r.len() as f64;
+                        (l, trial, p)
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+                    .unwrap();
+                loss = winner.0;
+                best = winner.2;
             }
-        }
-        if !loss.is_finite() {
-            let r = residual(&best);
-            loss = r.iter().map(|v| v * v).sum::<f64>() / r.len() as f64;
-        }
-        fitted.push(ChannelParams {
-            channel: ["R", "G", "B"][c],
-            a: best[0],
-            b: best[1],
-            c: best[2],
-            d: best[3],
-            rmse: loss.sqrt(),
-        });
-    }
+            if !loss.is_finite() {
+                let r = residual(&best);
+                loss = r.iter().map(|v| v * v).sum::<f64>() / r.len() as f64;
+            }
+            ChannelParams {
+                channel: ["R", "G", "B"][c],
+                a: best[0],
+                b: best[1],
+                c: best[2],
+                d: best[3],
+                rmse: loss.sqrt(),
+            }
+        })
+        .collect();
     Ok(fitted.try_into().unwrap())
 }
 pub fn evaluate_attenuation(z: f32, p: &ChannelParams) -> f32 {
@@ -145,6 +152,31 @@ pub fn recover_scene(
     original: &Image,
     cfg: &Config,
 ) -> (Image, [f64; 3]) {
+    recover_impl(direct, depth, params, original, cfg, false)
+}
+/// Apply the video's pointwise minimum envelope R >= G >= B, also after interpolation.
+pub fn recover_scene_video(
+    direct: &Image,
+    depth: &Image,
+    params: &Params,
+    original: &Image,
+    cfg: &Config,
+) -> Image {
+    recover_impl(direct, depth, params, original, cfg, true).0
+}
+pub fn video_beta(z: f32, params: &Params) -> [f32; 3] {
+    let r = evaluate_attenuation(z, &params[0]);
+    let g = evaluate_attenuation(z, &params[1]).min(r);
+    [r, g, evaluate_attenuation(z, &params[2]).min(g)]
+}
+fn recover_impl(
+    direct: &Image,
+    depth: &Image,
+    params: &Params,
+    original: &Image,
+    cfg: &Config,
+    video: bool,
+) -> (Image, [f64; 3]) {
     let cap = cfg.z_clip.or_else(|| {
         cfg.auto_z_clip
             .then(|| percentile(&depth.data, 95.0) as f32)
@@ -157,10 +189,13 @@ pub fn recover_scene(
         if cfg.max_gain > 1.0 {
             let knee = (0.75 * cfg.max_gain).max(1.0);
             let headroom = (cfg.max_gain - knee).max(1e-6);
+            let beta = if video {
+                video_beta(z, params)
+            } else {
+                std::array::from_fn(|c| evaluate_attenuation(z, &params[c]))
+            };
             for c in 0..3 {
-                let raw = (evaluate_attenuation(z, &params[c]) * z)
-                    .clamp(0.0, 15.0)
-                    .exp();
+                let raw = (beta[c] * z).clamp(0.0, 15.0).exp();
                 gain[c] = if raw > knee {
                     knee + headroom * ((raw - knee) / headroom).tanh()
                 } else {
@@ -196,6 +231,11 @@ pub fn recover_scene(
         }
     });
     let mut counts = [0usize; 3];
+    // Video does not publish per-frame gain-cap diagnostics. Avoid a second
+    // full-frame exponential pass after recovery on its hot path.
+    if video {
+        return (out, [0.0; 3]);
+    }
     for &depth in &depth.data {
         let z = cap.map_or(depth, |c| depth.min(c));
         for c in 0..3 {

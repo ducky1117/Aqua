@@ -1,4 +1,4 @@
-//! CPU Sea-Thru v0.1 single-image pipeline. Arrays are contiguous HWC float32.
+//! Multi-core Sea-Thru image/video pipeline. Arrays are contiguous HWC float32.
 pub mod attenuation;
 pub mod backscatter;
 pub mod depth;
@@ -7,7 +7,10 @@ pub mod io;
 pub mod lm;
 pub mod npy;
 pub mod postprocess;
+pub mod temporal;
 pub mod util;
+pub mod video;
+pub mod video_io;
 
 use serde::{Deserialize, Serialize};
 
