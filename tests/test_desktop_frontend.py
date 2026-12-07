@@ -35,6 +35,7 @@ IPC_COMMANDS = {
     "pick_save_path": ["default_name", "extension"],
     "load_photo": ["path", "model_path", "provider", "refit", "mock_depth"],
     "render_photo": ["photo_id", "tier", "params"],
+    "close_photo": ["photo_id"],
     "save_photo": ["photo_id", "output_path", "params"],
     "list_presets": [],
     "save_preset": ["name", "params"],
@@ -237,7 +238,7 @@ class FrontendContractTest(unittest.TestCase):
             self.assertIn(label, self.html)
 
     def test_photo_toolbar(self):
-        for label in ("파일 열기", "폴더 열기", "깊이 재추정", "깊이 맵 보기", "풀해상도 저장"):
+        for label in ("파일 열기", "폴더 열기", "파일 닫기", "깊이 재추정", "깊이 맵 보기", "풀해상도 저장"):
             self.assertIn(label, self.html)
 
     def test_synchronized_video_player(self):

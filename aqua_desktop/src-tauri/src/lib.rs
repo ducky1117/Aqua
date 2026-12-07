@@ -292,6 +292,27 @@ async fn render_photo(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command(rename_all = "snake_case")]
+async fn close_photo(
+    photo_id: Option<String>,
+    state: State<'_, Backend>,
+) -> IpcResult<bool> {
+    let cache = state.photos.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        ipc((|| {
+            let mut cache = cache
+                .lock()
+                .map_err(|_| anyhow::anyhow!("photo cache unavailable"))?;
+            let removed = match photo_id.as_deref().filter(|s| !s.is_empty()) {
+                Some(id) => cache.evict(id),
+                None => cache.clear() > 0,
+            };
+            Ok(removed)
+        })())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command(rename_all = "snake_case")]
 async fn save_photo(
     photo_id: String,
     output_path: String,
@@ -544,6 +565,7 @@ pub fn run() {
             pick_save_path,
             load_photo,
             render_photo,
+            close_photo,
             save_photo,
             list_presets,
             save_preset,
@@ -571,5 +593,12 @@ mod tests {
         assert!(needs_video_preview_proxy("h264", "yuv420p10le"));
         assert!(needs_video_preview_proxy("prores", "yuv422p10le"));
         assert!(needs_video_preview_proxy("unknown", "unknown"));
+    }
+
+    #[test]
+    fn photo_cache_evict_and_clear_handle_missing_entries() {
+        let mut cache = PhotoCache::default();
+        assert!(!cache.evict("nonexistent"));
+        assert_eq!(cache.clear(), 0);
     }
 }

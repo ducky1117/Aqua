@@ -43,6 +43,7 @@ multi-word top-level argument keys, so both Tauri argument conventions work.)
 | `pick_save_path` | `{ default_name, extension }` |
 | `load_photo` | `{ path, model_path, provider, refit, mock_depth }` |
 | `render_photo` | `{ photo_id, tier: "draft" \| "preview", params }` |
+| `close_photo` | `{ photo_id }` (`null` clears all cached photos) |
 | `save_photo` | `{ photo_id, output_path, params }` |
 | `list_presets` / `save_preset` / `delete_preset` | – / `{ name, params }` / `{ name }` |
 | `probe_video` | `{ path }` |

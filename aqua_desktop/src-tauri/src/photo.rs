@@ -280,6 +280,24 @@ impl PhotoCache {
     pub fn contains(&self, path: &Path) -> bool {
         self.photos.contains_key(&photo_id(path))
     }
+    pub fn evict(&mut self, id: &str) -> bool {
+        let mut removed = self.photos.remove(id).is_some();
+        self.lru.retain(|p| p != id);
+        if !removed {
+            if let Ok(canon) = std::fs::canonicalize(Path::new(id)) {
+                let cid = photo_id(&canon);
+                removed = self.photos.remove(&cid).is_some();
+                self.lru.retain(|p| p != &cid);
+            }
+        }
+        removed
+    }
+    pub fn clear(&mut self) -> usize {
+        let count = self.photos.len();
+        self.photos.clear();
+        self.lru.clear();
+        count
+    }
     fn touch(&mut self, id: &str) {
         self.lru.retain(|p| p != id);
         self.lru.push_back(id.into());

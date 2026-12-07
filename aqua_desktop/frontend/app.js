@@ -32,6 +32,7 @@
     PICK_SAVE_PATH: "pick_save_path",
     LOAD_PHOTO: "load_photo",
     RENDER_PHOTO: "render_photo",
+    CLOSE_PHOTO: "close_photo",
     SAVE_PHOTO: "save_photo",
     LIST_PRESETS: "list_presets",
     SAVE_PRESET: "save_preset",
@@ -294,12 +295,31 @@
     const strip = $("filmstrip");
     strip.innerHTML = "";
     for (const p of state.photos) {
+      const item = document.createElement("div");
+      item.className = "film-item";
+      item.setAttribute("aria-selected", String(p.path === state.currentPath));
       const b = document.createElement("button");
       b.className = "film"; b.type = "button"; b.role = "option";
       b.textContent = p.name; b.title = p.path;
       b.setAttribute("aria-selected", String(p.path === state.currentPath));
       b.addEventListener("click", () => loadPhoto(p.path));
-      strip.appendChild(b);
+      const x = document.createElement("button");
+      x.className = "film-close"; x.type = "button";
+      x.textContent = "×";
+      x.title = `${p.name} 닫기`;
+      x.setAttribute("aria-label", `${p.name} 닫기`);
+      x.addEventListener("click", (e) => { e.stopPropagation(); closePhoto(p.path); });
+      item.appendChild(b);
+      item.appendChild(x);
+      strip.appendChild(item);
+    }
+    if (state.photos.length > 1) {
+      const clearBtn = document.createElement("button");
+      clearBtn.className = "film-clear"; clearBtn.type = "button";
+      clearBtn.textContent = "모두 닫기";
+      clearBtn.title = "열린 사진 목록 모두 닫기";
+      clearBtn.addEventListener("click", closeAllPhotos);
+      strip.appendChild(clearBtn);
     }
   }
   async function discoverDirs(dirs) {
@@ -340,6 +360,60 @@
   }
   function setPhotoControls(enabled) {
     for (const id of ["refitBtn", "depthToggle", "zoomToggle", "saveFullBtn"]) $(id).disabled = !enabled;
+    $("closePhotoBtn").disabled = !state.currentPath;
+  }
+  function resetTelemetry() {
+    for (const id of ["telResolution", "telProvider", "telLoad", "telFit", "telRender", "telGainCap", "telWaterMask"]) {
+      $(id).textContent = "–";
+    }
+    $("telPhysics").innerHTML = '<tr><td colspan="4" class="muted">사진이 로드되지 않았습니다</td></tr>';
+  }
+  function clearActivePhoto() {
+    state.loadSeq++;
+    state.renderSeq++;
+    state.paintedSeq = state.renderSeq;
+    clearTimeout(state.draftTimer);
+    clearTimeout(state.previewTimer);
+    state.currentPath = "";
+    state.photoId = null;
+    state.loaded = false;
+    state.afterSrc = "";
+    state.depthSrc = "";
+    state.depthView = false;
+    state.zoom = false;
+    $("depthToggle").setAttribute("aria-pressed", "false");
+    $("zoomToggle").setAttribute("aria-pressed", "false");
+    $("zoomToggle").textContent = "맞춤";
+    $("viewport").classList.remove("loaded", "zoomed");
+    $("viewport").classList.add("fit");
+    $("beforeImg").removeAttribute("src");
+    $("afterImg").removeAttribute("src");
+    $("afterLabel").textContent = "Sea-Thru";
+    $("afterLabel").classList.remove("depth");
+    $("latencyBadge").hidden = true;
+    setBusy(false);
+    setPhotoControls(false);
+    resetTelemetry();
+    setSplit(50);
+  }
+  function closePhoto(path) {
+    const target = path || state.currentPath;
+    if (!target) return;
+    const isActive = target === state.currentPath;
+    const evictId = isActive ? (state.photoId || target) : target;
+    state.photos = state.photos.filter((p) => p.path !== target);
+    if (isActive) clearActivePhoto();
+    renderPhotoList();
+    invoke(CMD.CLOSE_PHOTO, { photo_id: evictId }).catch(() => {});
+  }
+  function closeAllPhotos() {
+    if (!state.photos.length && !state.loaded) return;
+    state.photos = [];
+    state.dirs = [];
+    store.set("aqua.dirs", []);
+    clearActivePhoto();
+    renderPhotoList();
+    invoke(CMD.CLOSE_PHOTO, { photo_id: null }).catch(() => {});
   }
   async function loadPhoto(path, refit = false) {
     if (!path) return;
@@ -577,7 +651,17 @@
   function initPhotoToolbar() {
     $("openFilesBtn").addEventListener("click", openFiles);
     $("openFolderBtn").addEventListener("click", openFolder);
-    $("photoSelect").addEventListener("change", (e) => loadPhoto(e.target.value));
+    $("photoSelect").addEventListener("change", (e) => {
+      if (e.target.value) loadPhoto(e.target.value);
+      else { clearActivePhoto(); renderPhotoList(); }
+    });
+    $("closePhotoBtn").addEventListener("click", () => closePhoto());
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "w" && !$("panel-photo").hidden && state.currentPath) {
+        e.preventDefault();
+        closePhoto();
+      }
+    });
     $("refitBtn").addEventListener("click", () => loadPhoto(state.currentPath, true));
     $("depthToggle").addEventListener("click", (e) => {
       state.depthView = !state.depthView;
@@ -1390,6 +1474,11 @@
         if (!src) throw new Error("unknown photo_id");
         const b64 = restore(src, params, tier === "draft");
         return { jpeg_b64: b64, tier, render_ms: performance.now() - t0, diagnostics: { gain_cap_fraction: 0.01 * params.max_gain / 4, water_mask_mean: 0.2731 } };
+      },
+      async close_photo({ photo_id }) {
+        if (photo_id) delete photos[photo_id];
+        else for (const k of Object.keys(photos)) delete photos[k];
+        return true;
       },
       async save_photo({ output_path }) { await delay(900); return { output_path, elapsed_ms: 880 }; },
       async list_presets() {
