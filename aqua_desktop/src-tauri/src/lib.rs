@@ -333,6 +333,78 @@ pub struct VideoMeta {
     duration_sec: f64,
     has_audio: bool,
     color_space: String,
+    codec_name: String,
+    pix_fmt: String,
+    needs_preview_proxy: bool,
+}
+pub(crate) fn needs_video_preview_proxy(codec_name: &str, pix_fmt: &str) -> bool {
+    let codec = codec_name.to_ascii_lowercase();
+    let pix = pix_fmt.to_ascii_lowercase();
+    !(codec == "h264" && matches!(pix.as_str(), "yuv420p" | "yuvj420p"))
+}
+fn fnv1a_128(data: &[u8]) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in data {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= (b ^ 0xa5) as u64;
+        h2 = h2.wrapping_mul(0x100000001b3);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+fn run_ffmpeg_preview_proxy(
+    src: &Path,
+    dst: &Path,
+    max_seconds: Option<f64>,
+    hwaccel: bool,
+) -> Result<()> {
+    let mut cmd = Command::new("ffmpeg");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.args(["-y", "-v", "error"]);
+    if hwaccel {
+        cmd.args(["-hwaccel", "auto"]);
+    }
+    cmd.arg("-i").arg(src);
+    if let Some(secs) = max_seconds.filter(|s| s.is_finite() && *s > 0.0) {
+        cmd.args(["-t", &format!("{secs:.3}")]);
+    }
+    cmd.args([
+        "-map",
+        "0:v:0",
+        "-an",
+        "-vf",
+        "scale='if(gt(iw,ih),min(960,iw),-2)':'if(gt(iw,ih),-2,min(960,ih))'",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "24",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+    ])
+    .arg(dst);
+    let out = cmd.output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "ffmpeg preview proxy failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+#[derive(Serialize)]
+pub struct PreviewProxyResult {
+    proxy_path: String,
+    transcoded: bool,
+    codec_name: String,
+    max_seconds: Option<f64>,
 }
 #[tauri::command(rename_all = "snake_case")]
 async fn probe_video(path: String) -> IpcResult<VideoMeta> {
@@ -340,6 +412,7 @@ async fn probe_video(path: String) -> IpcResult<VideoMeta> {
         ipc((|| {
             let p = Path::new(&path);
             let info = rust_aqua::video_io::probe_video(p)?;
+            let needs_preview_proxy = needs_video_preview_proxy(&info.codec_name, &info.pix_fmt);
             Ok(VideoMeta {
                 name: p
                     .file_name()
@@ -354,6 +427,85 @@ async fn probe_video(path: String) -> IpcResult<VideoMeta> {
                 duration_sec: info.nb_frames as f64 / info.fps,
                 has_audio: info.has_audio,
                 color_space: info.color_space,
+                codec_name: info.codec_name,
+                pix_fmt: info.pix_fmt,
+                needs_preview_proxy,
+            })
+        })())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command(rename_all = "snake_case")]
+async fn prepare_video_preview(
+    path: String,
+    max_seconds: Option<f64>,
+) -> IpcResult<PreviewProxyResult> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ipc((|| {
+            let p = Path::new(&path);
+            let info = rust_aqua::video_io::probe_video(p)?;
+            if !needs_video_preview_proxy(&info.codec_name, &info.pix_fmt) {
+                return Ok(PreviewProxyResult {
+                    proxy_path: path,
+                    transcoded: false,
+                    codec_name: info.codec_name,
+                    max_seconds,
+                });
+            }
+            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let meta = std::fs::metadata(&canon)?;
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            let max_ms = max_seconds
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .map(|s| (s * 1000.0).round() as u64)
+                .unwrap_or(0);
+            let key = fnv1a_128(
+                format!(
+                    "v1|{}|{}|{}|{}|{}",
+                    canon.to_string_lossy(),
+                    meta.len(),
+                    mtime.0,
+                    mtime.1,
+                    max_ms
+                )
+                .as_bytes(),
+            );
+            let cache_dir = std::env::temp_dir().join("aqua-studio-preview-cache");
+            std::fs::create_dir_all(&cache_dir)?;
+            let final_path = cache_dir.join(format!("{key}.mp4"));
+            if final_path
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() > 0)
+            {
+                return Ok(PreviewProxyResult {
+                    proxy_path: final_path.to_string_lossy().into_owned(),
+                    transcoded: true,
+                    codec_name: info.codec_name,
+                    max_seconds,
+                });
+            }
+            let tmp_path = cache_dir.join(format!("{key}.{}.tmp.mp4", std::process::id()));
+            let res = run_ffmpeg_preview_proxy(&canon, &tmp_path, max_seconds, true)
+                .or_else(|_| run_ffmpeg_preview_proxy(&canon, &tmp_path, max_seconds, false));
+            if let Err(e) = res {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+            if let Err(_) = std::fs::rename(&tmp_path, &final_path) {
+                let _ = std::fs::remove_file(&final_path);
+                std::fs::rename(&tmp_path, &final_path)?;
+            }
+            Ok(PreviewProxyResult {
+                proxy_path: final_path.to_string_lossy().into_owned(),
+                transcoded: true,
+                codec_name: info.codec_name,
+                max_seconds,
             })
         })())
     })
@@ -397,6 +549,7 @@ pub fn run() {
             save_preset,
             delete_preset,
             probe_video,
+            prepare_video_preview,
             jobs::start_video_job,
             jobs::start_batch_photos,
             jobs::cancel_job,
@@ -404,4 +557,19 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("run Aqua Sea-Thru Studio");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_proxy_detection_flags_hevc_and_10bit() {
+        assert!(!needs_video_preview_proxy("h264", "yuv420p"));
+        assert!(!needs_video_preview_proxy("H264", "yuvj420p"));
+        assert!(needs_video_preview_proxy("hevc", "yuv420p"));
+        assert!(needs_video_preview_proxy("h264", "yuv420p10le"));
+        assert!(needs_video_preview_proxy("prores", "yuv422p10le"));
+        assert!(needs_video_preview_proxy("unknown", "unknown"));
+    }
 }

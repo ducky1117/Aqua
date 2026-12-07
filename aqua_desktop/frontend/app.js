@@ -37,6 +37,7 @@
     SAVE_PRESET: "save_preset",
     DELETE_PRESET: "delete_preset",
     PROBE_VIDEO: "probe_video",
+    PREPARE_VIDEO_PREVIEW: "prepare_video_preview",
     START_VIDEO_JOB: "start_video_job",
     START_BATCH_PHOTOS: "start_batch_photos",
     CANCEL_JOB: "cancel_job",
@@ -179,7 +180,7 @@
     afterSrc: "",
     depthSrc: "",
     presets: [],         // [{ name, builtin, params }]
-    video: { input: "", output: "", probe: null, jobId: null, running: false, lastOutput: "" },
+    video: { input: "", output: "", probe: null, jobId: null, running: false, lastOutput: "", proxySeq: 0, proxyPath: "" },
     batch: { files: store.get("aqua.batchFiles", []), outDir: store.get("aqua.batchOut", ""), jobId: null, running: false, done: 0 },
   };
   if (typeof state.params.z_clip === "number") state.lastZClip = state.params.z_clip;
@@ -722,17 +723,47 @@
   function suggestOutput(input) {
     return `${dirname(input)}${sep(input)}${stem(input)}_seathru.mp4`;
   }
+  function setVideoCaption(id, text) {
+    const el = $(id);
+    if (el) el.textContent = text;
+  }
+  async function prepareOriginalProxy(path, codecLabel, maxSeconds) {
+    const seq = ++state.video.proxySeq;
+    const tag = codecLabel ? codecLabel.toUpperCase() : "HEVC";
+    setVideoCaption("videoOrigCaption", `Original · ${tag} 미리보기 변환 중…`);
+    try {
+      const res = await invoke(CMD.PREPARE_VIDEO_PREVIEW, { path, max_seconds: maxSeconds ?? null });
+      if (seq !== state.video.proxySeq || state.video.input !== path) return;
+      const proxyPath = pick(res, "proxy_path", "path") || path;
+      const transcoded = !!pick(res, "transcoded");
+      state.video.proxyPath = proxyPath;
+      setVideoSource($("videoOriginal"), proxyPath);
+      if (transcoded) {
+        const capNote = maxSeconds ? `${Math.round(maxSeconds)}초 ` : "";
+        setVideoCaption("videoOrigCaption", `Original (${capNote}H.264 미리보기)`);
+      } else {
+        setVideoCaption("videoOrigCaption", "Original");
+      }
+    } catch (e) {
+      if (seq !== state.video.proxySeq || state.video.input !== path) return;
+      setVideoCaption("videoOrigCaption", `Original (${tag} 미리보기 실패)`);
+      toast(`원본 미리보기 변환 실패: ${errText(e)}`, true, 5000);
+    }
+  }
   async function pickVideo() {
     let res;
     try { res = await invoke(CMD.PICK_FILES, { kind: "video", multiple: false }); } catch (e) { toast(errText(e), true); return; }
     const path = asPaths(res)[0];
     if (!path) return;
     state.video.input = path;
+    state.video.proxySeq++;
+    state.video.proxyPath = "";
     $("videoInputPath").value = path;
     $("videoInputPath").title = path;
     $("videoOutputPath").value = suggestOutput(path);
-    setVideoSource($("videoOriginal"), path);
-    $("videoRestored").removeAttribute("src");
+    setVideoSource($("videoOriginal"), "");
+    setVideoSource($("videoRestored"), "");
+    setVideoCaption("videoOrigCaption", "Original");
     state.video.lastOutput = "";
     updateVideoButtons();
     try {
@@ -744,14 +775,26 @@
       const dur = num(pick(p, "duration_sec", "duration", "duration_s"));
       const audio = pick(p, "has_audio", "audio");
       const color = pick(p, "color_space", "colorspace", "color_primaries") || "";
-      $("probeRes").textContent = w && h ? `${w}×${h}` : "–";
+      const codec = String(pick(p, "codec_name", "codec") || "");
+      const needsProxy = !!pick(p, "needs_preview_proxy");
+      const codecBadge = codec && !/^h264$/i.test(codec) ? ` (${codec.toUpperCase()})` : "";
+      $("probeRes").textContent = w && h ? `${w}×${h}${codecBadge}` : "–";
       $("probeFps").textContent = fps !== undefined ? fps.toFixed(3).replace(/\.?0+$/, "") : "–";
       $("probeFrames").textContent = frames ?? "–";
       $("probeDuration").textContent = dur !== undefined ? `${fmtClock(dur)} (${dur.toFixed(1)} s)` : "–";
       $("probeAudio").textContent = audio === undefined ? "–" : (typeof audio === "string" ? audio : (audio ? "있음 (copy)" : "없음"));
       $("probeColor").textContent = color ? `${color}${/709/.test(color) ? " ✓" : ""}` : "–";
       $("probeColor").title = /709/.test(color) ? "BT.709 색공간 유지" : "";
-    } catch (e) { toast(`probe_video 실패: ${errText(e)}`, true); }
+      if (needsProxy && !bridge.mock) {
+        const capSecs = dur !== undefined && dur > 90 ? 15 : null;
+        prepareOriginalProxy(path, codec, capSecs);
+      } else {
+        setVideoSource($("videoOriginal"), path);
+      }
+    } catch (e) {
+      toast(`probe_video 실패: ${errText(e)}`, true);
+      setVideoSource($("videoOriginal"), path);
+    }
   }
   async function pickVideoOutput() {
     const cur = $("videoOutputPath").value.trim() || (state.video.input ? suggestOutput(state.video.input) : "output_seathru.mp4");
@@ -833,6 +876,7 @@
       v.lastOutput = pick(p, "output_path", "output") || v.pendingOutput || $("videoOutputPath").value;
       setVideoStatus("done", "완료");
       $("videoBar").style.width = "100%"; $("videoPct").textContent = "100%";
+      $("videoOriginal").pause();
       setVideoSource($("videoRestored"), v.lastOutput, true);
       toast(`영상 복원 완료: ${basename(v.lastOutput)}`);
     } else if (/^(error|failed|failure)$/.test(status)) {
@@ -855,10 +899,18 @@
 
   // --- synchronized comparison player ---
   function isPlayableVideo(el) {
-    return !!(el && (el.currentSrc || el.getAttribute("src")) && el.readyState >= 1 && isFinite(el.duration) && el.duration > 0);
+    return !!(
+      el &&
+      (el.currentSrc || el.getAttribute("src")) &&
+      el.readyState >= 1 &&
+      isFinite(el.duration) &&
+      el.duration > 0 &&
+      el.videoWidth > 0 &&
+      el.videoHeight > 0
+    );
   }
   function setVideoSource(el, path) {
-    if (!path) { el.removeAttribute("src"); el.load(); syncVideoPlayers(); return; }
+    if (!path) { el.pause(); el.removeAttribute("src"); el.load(); syncVideoPlayers(); return; }
     // Strip Windows extended-length UNC prefix if present before convertFileSrc
     const cleanPath = String(path).replace(/^\\\\\?\\/, "");
     const src = bridge.fileSrc(cleanPath);
@@ -869,34 +921,47 @@
     el.load();
     syncVideoPlayers();
   }
-  function syncVideoPlayers() {
+  function getVideoRoles() {
     const a = $("videoOriginal"), b = $("videoRestored");
     const aOk = isPlayableVideo(a), bOk = isPlayableVideo(b);
-    const master = aOk ? a : (bOk ? b : null);
+    // Prefer restored clip as master so a 10s preview compares cleanly over 0:00-0:10.
+    const master = bOk ? b : (aOk ? a : null);
+    const slave = aOk && bOk ? a : null;
+    return { a, b, aOk, bOk, master, slave };
+  }
+  function syncVideoPlayers() {
+    const { a, b, master } = getVideoRoles();
     const hasSrc = !!(a.getAttribute("src") || b.getAttribute("src"));
     $("videoPlayBtn").disabled = !hasSrc;
     $("videoScrub").disabled = !master;
-    if (!master) { $("videoTime").textContent = "0:00 / 0:00"; return; }
+    if (!master) {
+      $("videoScrub").value = "0";
+      $("videoTime").textContent = "0:00 / 0:00";
+      return;
+    }
+    if (master.duration > 0) {
+      $("videoScrub").value = String(Math.round((master.currentTime / master.duration) * 1000));
+    }
     $("videoTime").textContent = `${fmtClock(master.currentTime)} / ${fmtClock(master.duration)}`;
   }
   function initVideoPlayer() {
     const a = $("videoOriginal"), b = $("videoRestored"), play = $("videoPlayBtn"), scrub = $("videoScrub");
     let scrubbing = false;
-    const masterEl = () => (isPlayableVideo(a) ? a : (isPlayableVideo(b) ? b : null));
-    const slaveEl = () => (isPlayableVideo(a) && isPlayableVideo(b) ? b : null);
 
     play.addEventListener("click", async () => {
-      const m = masterEl();
-      const s = slaveEl();
+      const { master: m, slave: s } = getVideoRoles();
       if (!m) {
-        toast("영상 메타데이터를 아직 불러오지 못했습니다. (원본이 HEVC/H.265인 경우 '폴더에서 열기'로 외부 플레이어 재생 가능)", true);
+        toast("영상을 아직 불러오지 못했습니다. 미리보기 변환이 진행 중이면 잠시 기다려 주세요.", true);
         return;
       }
       if (m.paused) {
-        if (s && Math.abs(s.currentTime - m.currentTime) > 0.05) s.currentTime = Math.min(m.currentTime, s.duration || m.currentTime);
+        if (m.duration && m.currentTime >= m.duration - 0.05) m.currentTime = 0;
+        if (s && Math.abs(s.currentTime - m.currentTime) > 0.05) {
+          s.currentTime = Math.min(m.currentTime, s.duration || m.currentTime);
+        }
         try {
           await m.play();
-          if (s) s.play().catch(() => {});
+          if (s && m.currentTime < (s.duration || 0) - 0.05) s.play().catch(() => {});
         } catch (e) { toast(`재생 실패: ${errText(e)}`, true); }
       } else {
         a.pause(); b.pause();
@@ -904,39 +969,64 @@
     });
 
     for (const el of [a, b]) {
-      el.addEventListener("play", () => { if (el === masterEl()) play.textContent = "❚❚ 일시정지"; });
+      el.addEventListener("play", () => { if (el === getVideoRoles().master) play.textContent = "❚❚ 일시정지"; });
       el.addEventListener("pause", () => {
-        if (el === masterEl()) {
+        const { master: m, slave: s } = getVideoRoles();
+        if (el === m) {
           play.textContent = "▶ 재생";
-          const s = slaveEl(); if (s && !s.paused) s.pause();
+          if (s && !s.paused) s.pause();
         }
       });
       el.addEventListener("ended", () => {
-        if (el === masterEl()) {
+        const { master: m, slave: s } = getVideoRoles();
+        if (el === m) {
           play.textContent = "▶ 재생";
-          const s = slaveEl(); if (s) s.pause();
+          if (s) s.pause();
         }
       });
-      el.addEventListener("loadedmetadata", () => {
-        if (el === b && isPlayableVideo(a)) b.currentTime = Math.min(a.currentTime || 0, b.duration || 0);
+      const onLoaded = () => {
+        // Fallback: if Original loaded audio-only (videoWidth === 0, e.g. HEVC without extension), auto-proxy it.
+        if (el === a && !bridge.mock && el.readyState >= 1 && el.videoWidth === 0 && state.video.input && !state.video.proxyPath) {
+          const dur = num(pick(state.video.probe, "duration_sec", "duration"));
+          prepareOriginalProxy(state.video.input, pick(state.video.probe, "codec_name") || "HEVC", dur && dur > 90 ? 15 : null);
+          syncVideoPlayers();
+          return;
+        }
+        const { master: m, slave: s } = getVideoRoles();
+        if (m && s) {
+          const target = Math.min(m.currentTime || 0, s.duration || 0);
+          if (Math.abs(s.currentTime - target) > 0.05) s.currentTime = target;
+          if (!m.paused && s.paused && m.currentTime < (s.duration || 0) - 0.05) s.play().catch(() => {});
+        }
         syncVideoPlayers();
-      });
+      };
+      el.addEventListener("loadedmetadata", onLoaded);
+      el.addEventListener("loadeddata", onLoaded);
       el.addEventListener("timeupdate", () => {
-        const m = masterEl();
+        const { master: m, slave: s } = getVideoRoles();
         if (el !== m) return;
         if (!scrubbing && m.duration) scrub.value = String(Math.round((m.currentTime / m.duration) * 1000));
-        const s = slaveEl();
-        if (s && !m.paused && Math.abs(s.currentTime - m.currentTime) > 0.12) {
-          s.currentTime = Math.min(m.currentTime, s.duration || m.currentTime);
+        if (s) {
+          if (m.currentTime >= (s.duration || 0) - 0.04) {
+            if (!s.paused) s.pause();
+          } else if (!m.paused && Math.abs(s.currentTime - m.currentTime) > 0.12) {
+            s.currentTime = Math.min(m.currentTime, s.duration || m.currentTime);
+          }
         }
         syncVideoPlayers();
       });
       el.addEventListener("error", () => {
         if (!el.getAttribute("src")) return;
+        if (el === a && !bridge.mock && state.video.input && !state.video.proxyPath) {
+          const dur = num(pick(state.video.probe, "duration_sec", "duration"));
+          prepareOriginalProxy(state.video.input, pick(state.video.probe, "codec_name") || "HEVC", dur && dur > 90 ? 15 : null);
+          syncVideoPlayers();
+          return;
+        }
         const label = el === a ? "원본 영상" : "복원 영상";
         const code = el.error ? el.error.code : 0;
         if (code === 3 || code === 4) {
-          toast(`${label} 코덱/경로를 내장 플레이어에서 재생할 수 없습니다 (HEVC 등). '폴더에서 열기'를 이용하세요.`, true, 5500);
+          toast(`${label} 코덱/경로를 내장 플레이어에서 재생할 수 없습니다. '폴더에서 열기'를 이용하세요.`, true, 5500);
         }
         syncVideoPlayers();
       });
@@ -944,12 +1034,12 @@
 
     scrub.addEventListener("input", () => {
       scrubbing = true;
-      const m = masterEl();
+      const { a: va, b: vb, master: m } = getVideoRoles();
       if (!m || !m.duration) return;
       const t = (parseInt(scrub.value, 10) / 1000) * m.duration;
       if (isFinite(t)) {
-        if (isPlayableVideo(a)) a.currentTime = Math.min(t, a.duration || t);
-        if (isPlayableVideo(b)) b.currentTime = Math.min(t, b.duration || t);
+        if (isPlayableVideo(va)) va.currentTime = Math.min(t, va.duration || t);
+        if (isPlayableVideo(vb)) vb.currentTime = Math.min(t, vb.duration || t);
       }
       syncVideoPlayers();
     });
@@ -1309,7 +1399,10 @@
       async save_preset({ name, params }) { if (BUILTINS[name]) throw new Error("기본 프리셋은 덮어쓸 수 없습니다"); userPresets[name] = params; return { ok: true }; },
       async delete_preset({ name }) { delete userPresets[name]; return { ok: true }; },
       async probe_video() {
-        return { width: 3840, height: 2160, fps: 29.97, frame_count: 1798, duration_sec: 59.99, has_audio: true, color_space: "bt709" };
+        return { width: 3840, height: 2160, fps: 29.97, frame_count: 1798, duration_sec: 59.99, has_audio: true, color_space: "bt709", codec_name: "h264", pix_fmt: "yuv420p", needs_preview_proxy: false };
+      },
+      async prepare_video_preview({ path, max_seconds }) {
+        return { proxy_path: path, transcoded: false, codec_name: "h264", max_seconds: max_seconds ?? null };
       },
       async start_video_job({ req }) {
         const fps = req.provider === "cpu" ? 6.2 : 24.8;

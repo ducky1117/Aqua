@@ -347,6 +347,8 @@ fn encoder_failure_contains_stderr() {
         color_space: "unknown".into(),
         color_transfer: "unknown".into(),
         color_primaries: "unknown".into(),
+        codec_name: "h264".into(),
+        pix_fmt: "yuv420p".into(),
     };
     let mut writer = VideoWriter::create(&out, &info, None, 18, "invalid-preset").unwrap();
     let _ = writer.write(&[0; 32 * 24 * 3]);

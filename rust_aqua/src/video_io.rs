@@ -18,6 +18,10 @@ pub struct VideoInfo {
     pub color_space: String,
     pub color_transfer: String,
     pub color_primaries: String,
+    #[serde(default)]
+    pub codec_name: String,
+    #[serde(default)]
+    pub pix_fmt: String,
 }
 pub fn probe_video(path: &Path) -> Result<VideoInfo> {
     let out = Command::new("ffprobe")
@@ -72,6 +76,8 @@ pub fn probe_video(path: &Path) -> Result<VideoInfo> {
         color_space: tag("color_space"),
         color_transfer: tag("color_transfer"),
         color_primaries: tag("color_primaries"),
+        codec_name: tag("codec_name"),
+        pix_fmt: tag("pix_fmt"),
     };
     ensure!(
         info.width > 0

@@ -40,6 +40,7 @@ IPC_COMMANDS = {
     "save_preset": ["name", "params"],
     "delete_preset": ["name"],
     "probe_video": ["path"],
+    "prepare_video_preview": ["path", "max_seconds"],
     "start_video_job": ["req"],
     "start_batch_photos": ["req"],
     "cancel_job": ["job_id"],
