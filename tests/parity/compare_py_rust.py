@@ -15,6 +15,16 @@ Artifacts: ``--diff-out`` writes a 3-panel PNG ``Python | Rust | 5x abs error`` 
 PSNR/SSIM/speedup banner; ``--json-out`` writes the full report; Markdown tables go to stdout.
 The exit code is 1 when PSNR < ``--min-psnr`` or SSIM < ``--min-ssim`` (or a shape differs).
 
+``--align-crop`` handles RAW active-area mismatches (e.g. ``rawler`` decoding an Olympus ORF to
+4034x3016 with its optical border while LibRaw/``rawpy`` crops to 4014x3016): when the two
+sides differ in (H, W) by at most ``--align-max-margin`` pixels per axis, the integer crop
+offset ``(dy, dx)`` of the larger frame is found once by exhaustive normalised
+cross-correlation (``cv2.matchTemplate`` / ``TM_CCOEFF_NORMED``) of the luminance of
+``preview_srgb`` (else ``linear_rgb``, else ``final_srgb``) over every offset in
+``[0..dH] x [0..dW]``, and that single offset is applied to every stage before computing
+pixel-aligned metrics. The offset is recorded as ``crop_alignment`` in the JSON and Markdown.
+Without the flag any shape mismatch is an error (strict mode).
+
 ``--batch`` treats ``--py-dir``/``--rust-dir`` as parents and compares every subdirectory name
 present in both (e.g. the four RAW samples); ``--diff-out`` is then a directory.
 
@@ -24,6 +34,8 @@ python tests/parity/compare_py_rust.py --py-dir tests/parity/golden/P5152803 \
     --rust-dir out/rust/P5152803 --diff-out out/parity_diff.png --json-out out/parity_report.json
 python tests/parity/compare_py_rust.py --batch --py-dir tests/parity/golden --rust-dir out/rust \
     --diff-out out/diffs --json-out out/parity_batch.json --min-psnr 40 --min-ssim 0.99
+python tests/parity/compare_py_rust.py --batch --align-crop --py-dir tests/parity/golden \
+    --rust-dir outputs/gate3_rust_e2e --diff-out outputs/gate4_reports/diffs
 """
 
 from __future__ import annotations
@@ -46,6 +58,8 @@ PARAM_KEYS = {
     "backscatter_params": ("B_inf", "beta_B", "J_prime", "beta_D_prime"),
     "atten_params": ("a", "b", "c", "d"),
 }
+ALIGN_MAX_MARGIN = 64
+ALIGN_REFERENCES = (PREVIEW_PNG, "linear_rgb.npy", FINAL_PNG)
 SSIM_WIN, SSIM_SIGMA, SSIM_K1, SSIM_K2 = 11, 1.5, 0.01, 0.03
 CHANNELS = ("R", "G", "B")
 
@@ -150,6 +164,112 @@ def load_meta(d: Path) -> dict:
 
 
 # --------------------------------------------------------------------------------------
+# Active-area crop alignment
+# --------------------------------------------------------------------------------------
+class AlignmentError(ValueError):
+    """The two frames cannot be related by a small integer crop."""
+
+
+def luminance(img: np.ndarray) -> np.ndarray:
+    """Rec.709 luma (any scale) of an ``[H,W,3]`` image, or the ``[H,W]`` image itself, as float32."""
+    a = np.asarray(img, np.float32)
+    if a.ndim == 3:
+        a = a[..., :3] @ np.asarray([0.2126, 0.7152, 0.0722], np.float32)
+    elif a.ndim != 2:
+        raise AlignmentError(f"cannot take luminance of shape {a.shape}")
+    return np.ascontiguousarray(np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0), dtype=np.float32)
+
+
+def find_crop_offset(img_a: np.ndarray, img_b: np.ndarray,
+                     max_margin: int = ALIGN_MAX_MARGIN) -> dict:
+    """Integer crop offset of the larger frame that best matches the smaller one.
+
+    One side must be at least as large as the other on both axes and the difference must be
+    ``<= max_margin`` per axis. Every offset in ``[0..dH] x [0..dW]`` is scored exactly with
+    zero-mean normalised cross-correlation of luminance (invariant to gain/offset, so it
+    tolerates the small tone differences between RAW decoders); a flat frame falls back to
+    minimum mean squared error. Returns ``dy``/``dx`` (offset inside the larger frame), which
+    side is larger, the score, and the margin of the best score over the runner-up.
+    """
+    ha, wa = np.shape(img_a)[:2]
+    hb, wb = np.shape(img_b)[:2]
+    dh, dw = abs(ha - hb), abs(wa - wb)
+    if dh > max_margin or dw > max_margin:
+        raise AlignmentError(f"size difference {dh}x{dw} px (H x W) exceeds the {max_margin} px crop margin "
+                             f"({ha}x{wa} vs {hb}x{wb})")
+    if ha >= hb and wa >= wb:
+        big, small, larger = img_a, img_b, ("a" if (dh or dw) else "none")
+    elif hb >= ha and wb >= wa:
+        big, small, larger = img_b, img_a, "b"
+    else:
+        raise AlignmentError(f"neither frame contains the other ({ha}x{wa} vs {hb}x{wb}); "
+                             "crop alignment needs one side larger on both axes")
+    lb, ls = luminance(big), luminance(small)
+    if dh == 0 and dw == 0:
+        return {"dy": 0, "dx": 0, "larger": "none", "method": "identity", "score": None, "score_margin": None}
+    method = "ncc"
+    if float(ls.std()) > 1e-12:
+        res = cv2.matchTemplate(lb, ls, cv2.TM_CCOEFF_NORMED).astype(np.float64)
+        res[~np.isfinite(res)] = -np.inf
+    else:
+        res = None
+    if res is None or not np.isfinite(res).any():
+        method = "mse"
+        res = -cv2.matchTemplate(lb, ls, cv2.TM_SQDIFF).astype(np.float64) / ls.size
+    flat = res.ravel()
+    best = int(np.argmax(flat))
+    dy, dx = np.unravel_index(best, res.shape)
+    second = np.max(np.delete(flat, best)) if flat.size > 1 else -np.inf
+    return {"dy": int(dy), "dx": int(dx), "larger": larger, "method": method, "score": float(flat[best]),
+            "score_margin": float(flat[best] - second) if np.isfinite(second) else None}
+
+
+def _load_reference(d: Path, name: str) -> np.ndarray:
+    return load_png(d / name) if name.endswith(".png") else np.load(d / name, allow_pickle=False)
+
+
+def detect_crop_alignment(py_dir: Path, rust_dir: Path, max_margin: int = ALIGN_MAX_MARGIN) -> dict:
+    """Find the single crop offset relating a Python dump to a Rust dump (see module docstring)."""
+    for name in ALIGN_REFERENCES:
+        if (py_dir / name).exists() and (rust_dir / name).exists():
+            a, b = _load_reference(py_dir, name), _load_reference(rust_dir, name)
+            off = find_crop_offset(a, b, max_margin)
+            py_shape, rs_shape = list(a.shape[:2]), list(b.shape[:2])
+            return {"dy": off["dy"], "dx": off["dx"], "py_shape": py_shape, "rust_shape": rs_shape,
+                    "aligned_shape": [min(py_shape[0], rs_shape[0]), min(py_shape[1], rs_shape[1])],
+                    "cropped_side": {"a": "python", "b": "rust", "none": None}[off["larger"]],
+                    "reference": name, "method": off["method"], "score": off["score"],
+                    "score_margin": off["score_margin"]}
+    raise AlignmentError(f"no shared alignment reference ({', '.join(ALIGN_REFERENCES)})")
+
+
+def apply_crop_alignment(a: np.ndarray, b: np.ndarray, align: dict | None):
+    """Crop ``a`` (Python) and ``b`` (Rust) to the aligned frame, or return them unchanged.
+
+    Arrays whose leading ``(H, W)`` match the alignment's ``py_shape``/``rust_shape`` are cropped
+    with the one recorded offset; anything else (equal shapes, other resolutions) is untouched.
+    """
+    if not align or align.get("cropped_side") is None:
+        return a, b
+    if list(a.shape[:2]) != align["py_shape"] or list(b.shape[:2]) != align["rust_shape"]:
+        return a, b
+    h, w = align["aligned_shape"]
+    dy, dx = align["dy"], align["dx"]
+    if align["cropped_side"] == "python":
+        return a[dy:dy + h, dx:dx + w], b
+    return a, b[dy:dy + h, dx:dx + w]
+
+
+def _crop_text(al: dict) -> str:
+    def dims(v):
+        return "x".join(str(x) for x in v)
+
+    score = "" if al.get("score") is None else ", %s %.6f" % (al["method"], al["score"])
+    return (f"dy={al['dy']} dx={al['dx']} (python {dims(al['py_shape'])}, rust {dims(al['rust_shape'])} "
+            f"-> {dims(al['aligned_shape'])}{score})")
+
+
+# --------------------------------------------------------------------------------------
 # Comparison
 # --------------------------------------------------------------------------------------
 def compare_params(py_meta: dict, rs_meta: dict) -> dict:
@@ -183,14 +303,23 @@ def compare_timings(py_meta: dict, rs_meta: dict) -> dict:
 
 
 def compare_dirs(py_dir: Path, rust_dir: Path, min_psnr: float | None = None,
-                 min_ssim: float | None = None, diff_out: Path | None = None) -> dict:
+                 min_ssim: float | None = None, diff_out: Path | None = None,
+                 align_crop: bool = False, align_max_margin: int = ALIGN_MAX_MARGIN) -> dict:
     py_dir, rust_dir = Path(py_dir), Path(rust_dir)
     py_meta, rs_meta = load_meta(py_dir), load_meta(rust_dir)
     report: dict = {"py_dir": str(py_dir), "rust_dir": str(rust_dir), "missing": [], "errors": []}
 
+    align = None
+    if align_crop:
+        try:
+            align = detect_crop_alignment(py_dir, rust_dir, align_max_margin)
+        except AlignmentError as exc:
+            report["errors"].append(f"align-crop: {exc}")
+        report["crop_alignment"] = align
+
     final = None
     if (py_dir / FINAL_PNG).exists() and (rust_dir / FINAL_PNG).exists():
-        a, b = load_png(py_dir / FINAL_PNG), load_png(rust_dir / FINAL_PNG)
+        a, b = apply_crop_alignment(load_png(py_dir / FINAL_PNG), load_png(rust_dir / FINAL_PNG), align)
         if a.shape != b.shape:
             report["errors"].append(f"final_srgb shape {a.shape} != {b.shape}")
         else:
@@ -204,7 +333,7 @@ def compare_dirs(py_dir: Path, rust_dir: Path, min_psnr: float | None = None,
 
     stages = {}
     if (py_dir / PREVIEW_PNG).exists() and (rust_dir / PREVIEW_PNG).exists():
-        a, b = load_png(py_dir / PREVIEW_PNG), load_png(rust_dir / PREVIEW_PNG)
+        a, b = apply_crop_alignment(load_png(py_dir / PREVIEW_PNG), load_png(rust_dir / PREVIEW_PNG), align)
         if a.shape == b.shape:
             stages["preview_srgb"] = {**array_stats(a, b), "shape": list(a.shape), "unit": "uint8"}
         else:
@@ -214,7 +343,7 @@ def compare_dirs(py_dir: Path, rust_dir: Path, min_psnr: float | None = None,
         if not (pp.exists() and rp.exists()):
             report["missing"].append(f"{name}.npy")
             continue
-        a, b = np.load(pp, allow_pickle=False), np.load(rp, allow_pickle=False)
+        a, b = apply_crop_alignment(np.load(pp, allow_pickle=False), np.load(rp, allow_pickle=False), align)
         if a.shape != b.shape:
             report["errors"].append(f"{name} shape {a.shape} != {b.shape}")
             continue
@@ -251,12 +380,14 @@ def find_batch_pairs(py_root: Path, rust_root: Path) -> list[str]:
 
 
 def compare_batch(py_root: Path, rust_root: Path, min_psnr=None, min_ssim=None,
-                  diff_dir: Path | None = None) -> dict:
+                  diff_dir: Path | None = None, align_crop: bool = False,
+                  align_max_margin: int = ALIGN_MAX_MARGIN) -> dict:
     names = find_batch_pairs(py_root, rust_root)
     samples = {}
     for n in names:
         d = None if diff_dir is None else Path(diff_dir) / f"{n}_parity_diff.png"
-        samples[n] = compare_dirs(Path(py_root) / n, Path(rust_root) / n, min_psnr, min_ssim, d)
+        samples[n] = compare_dirs(Path(py_root) / n, Path(rust_root) / n, min_psnr, min_ssim, d,
+                                  align_crop=align_crop, align_max_margin=align_max_margin)
     finals = [s["final_srgb"] for s in samples.values() if s["final_srgb"]]
     speed = [s["speedup_total"] for s in samples.values() if s["speedup_total"]]
     summary = {
@@ -267,7 +398,8 @@ def compare_batch(py_root: Path, rust_root: Path, min_psnr=None, min_ssim=None,
         "mean_speedup_total": float(np.mean(speed)) if speed else None,
         "geomean_speedup_total": float(np.exp(np.mean(np.log(speed)))) if speed else None,
     }
-    return {"batch": True, "py_root": str(py_root), "rust_root": str(rust_root), "samples": samples,
+    return {"batch": True, "py_root": str(py_root), "rust_root": str(rust_root), "align_crop": bool(align_crop),
+            "samples": samples,
             "summary": summary, "passed": bool(names) and all(s["passed"] for s in samples.values())}
 
 
@@ -341,6 +473,9 @@ def format_markdown(rep: dict, title: str | None = None) -> str:
     lines = []
     if title:
         lines.append(f"## {title}\n")
+    if "crop_alignment" in rep:
+        al = rep["crop_alignment"]
+        lines += [f"Crop alignment: {_crop_text(al) if al else 'FAILED'}", ""]
     f = rep.get("final_srgb")
     if f:
         lines += ["### Final sRGB parity", "", "| metric | all | R | G | B |", "|---|---|---|---|---|"]
@@ -387,13 +522,18 @@ def format_markdown(rep: dict, title: str | None = None) -> str:
 
 
 def format_batch_markdown(rep: dict) -> str:
-    lines = ["# Batch parity summary", "", "| sample | PSNR dB | SSIM | max err | MAE | speedup | result |",
-             "|---|---|---|---|---|---|---|"]
+    aligned = bool(rep.get("align_crop"))
+    head = "| sample | PSNR dB | SSIM | max err | MAE | speedup |" + (" crop dy,dx |" if aligned else "") + " result |"
+    lines = ["# Batch parity summary", "", head, "|---" * (head.count("|") - 1) + "|"]
     for n, s in rep["samples"].items():
         f = s["final_srgb"] or {}
+        crop = ""
+        if aligned:
+            al = s.get("crop_alignment")
+            crop = f" {al['dy']},{al['dx']} |" if al else " FAILED |"
         lines.append(f"| {n} | {_fmt_db(f.get('psnr_db')) if f else '-'} | {_g(f.get('ssim'), '{:.4f}')} | "
                      f"{f.get('max_abs_err', '-')} | {_g(f.get('mae'), '{:.3f}')} | "
-                     f"{_g(s['speedup_total'], '{:.2f}x')} | {'PASS' if s['passed'] else 'FAIL'} |")
+                     f"{_g(s['speedup_total'], '{:.2f}x')} |{crop} {'PASS' if s['passed'] else 'FAIL'} |")
     sm = rep["summary"]
     lines += ["", f"samples={sm['n_samples']}  min PSNR={_fmt_db(sm['min_psnr_db'])}  "
               f"min SSIM={_g(sm['min_ssim'], '{:.4f}')}  geomean speedup={_g(sm['geomean_speedup_total'], '{:.2f}x')}",
@@ -414,18 +554,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json-out", type=Path, default=None, help="JSON report path")
     p.add_argument("--min-psnr", type=float, default=40.0, help="Fail below this final PSNR (dB)")
     p.add_argument("--min-ssim", type=float, default=0.99, help="Fail below this final SSIM")
+    p.add_argument("--align-crop", action="store_true",
+                   help="Auto-align RAW active-area crops (single integer offset for all stages)")
+    p.add_argument("--align-max-margin", type=int, default=ALIGN_MAX_MARGIN,
+                   help=f"Largest per-axis size difference --align-crop accepts (default {ALIGN_MAX_MARGIN})")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.batch:
-        rep = compare_batch(args.py_dir, args.rust_dir, args.min_psnr, args.min_ssim, args.diff_out)
+        rep = compare_batch(args.py_dir, args.rust_dir, args.min_psnr, args.min_ssim, args.diff_out,
+                            align_crop=args.align_crop, align_max_margin=args.align_max_margin)
         if rep["summary"]["n_samples"] == 0:
             print(f"No matching sample subdirectories under {args.py_dir} and {args.rust_dir}", file=sys.stderr)
         print(format_batch_markdown(rep))
     else:
-        rep = compare_dirs(args.py_dir, args.rust_dir, args.min_psnr, args.min_ssim, args.diff_out)
+        rep = compare_dirs(args.py_dir, args.rust_dir, args.min_psnr, args.min_ssim, args.diff_out,
+                           align_crop=args.align_crop, align_max_margin=args.align_max_margin)
         print(format_markdown(rep, title=f"{args.py_dir.name}: Python vs Rust"))
     if args.json_out is not None:
         write_json(rep, args.json_out)

@@ -1,4 +1,4 @@
-"""CPU-only tests for the Phase 3 parity tooling (ONNX export, golden dump, Python-vs-Rust compare)."""
+"""CPU-only tests for the parity tooling (ONNX export, golden dump, Python-vs-Rust compare, Gate 4 bench)."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ def _load(name: str, path: Path):
 exporter = _load("export_depth_onnx", REPO_ROOT / "scripts" / "export_depth_onnx.py")
 golden = _load("generate_golden", REPO_ROOT / "scripts" / "generate_golden.py")
 cmp = _load("compare_py_rust", REPO_ROOT / "tests" / "parity" / "compare_py_rust.py")
+bench = _load("bench_phase4", REPO_ROOT / "scripts" / "bench_phase4.py")
 
 
 def _quiet(fn, *a, **kw):
@@ -391,6 +392,361 @@ class CompareTests(unittest.TestCase):
         self.assertTrue(rep["passed"])
         self.assertTrue((diff_dir / "PB240601_parity_diff.png").exists())
         self.assertTrue((diff_dir / "PB240602_parity_diff.png").exists())
+
+
+# --------------------------------------------------------------------------------------
+# RAW active-area crop alignment (--align-crop)
+# --------------------------------------------------------------------------------------
+CONTRACT_NPY = ("linear_rgb", "depth", "backscatter", "direct_signal", "illuminant", "recovered_linear")
+
+
+def make_textured_dump(d: Path, h: int, w: int, seed: int = 0, timings: dict | None = None) -> None:
+    """A dump with non-periodic smooth texture in every stage (unique best crop offset)."""
+    import cv2
+
+    rng = np.random.default_rng(seed)
+    d.mkdir(parents=True, exist_ok=True)
+
+    def tex(c):
+        a = rng.uniform(0, 1, (h, w, c) if c > 1 else (h, w)).astype(np.float32)
+        return cv2.GaussianBlur(a, (0, 0), 2.0).reshape(a.shape)
+
+    base = tex(3)
+    base = (base - base.min()) / (base.max() - base.min())
+    Image.fromarray(np.clip(20 + 210 * base, 0, 255).astype(np.uint8)).save(d / "final_srgb.png")
+    Image.fromarray(np.clip(10 + 200 * base[..., ::-1], 0, 255).astype(np.uint8)).save(d / "preview_srgb.png")
+    for name in CONTRACT_NPY:
+        arr = 1.5 + 7.5 * tex(1) if name == "depth" else tex(3)
+        golden.save_npy_v1(d / f"{name}.npy", arr)
+    meta = {"width": w, "height": h,
+            "timings_sec": timings or {k: 1.0 + i for i, k in enumerate(bench.TIMING_KEYS[:-1])} | {"total": 21.0}}
+    (d / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+def crop_dump(src: Path, dst: Path, dy: int, dx: int, h: int, w: int, timings: dict | None = None) -> None:
+    """Copy ``src`` cropped to ``[dy:dy+h, dx:dx+w]`` on every stage (rawpy-style active area)."""
+    dst.mkdir(parents=True, exist_ok=True)
+    for name in ("final_srgb.png", "preview_srgb.png"):
+        Image.fromarray(np.asarray(Image.open(src / name))[dy:dy + h, dx:dx + w]).save(dst / name)
+    for name in CONTRACT_NPY:
+        golden.save_npy_v1(dst / f"{name}.npy", np.load(src / f"{name}.npy")[dy:dy + h, dx:dx + w])
+    meta = json.loads((src / "meta.json").read_text(encoding="utf-8"))
+    meta.update(width=w, height=h)
+    if timings:
+        meta["timings_sec"] = timings
+    (dst / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+class CropAlignTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="parity_align_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _olympus_pair(self, root: Path, name: str = "P5152803", dy: int = 3, dx: int = 14, seed: int = 0):
+        # Rust (rawler) keeps the optical border: 126x200; Python (rawpy) crops to 120x180.
+        rs, py = root / "rust" / name, root / "py" / name
+        make_textured_dump(rs, 126, 200, seed=seed)
+        crop_dump(rs, py, dy, dx, 120, 180)
+        return py, rs
+
+    def test_detects_exact_asymmetric_offset_and_recovers_identity(self) -> None:
+        py, rs = self._olympus_pair(self.tmp)
+
+        # Default (strict) mode still rejects the shape mismatch cleanly.
+        strict = cmp.compare_dirs(py, rs, min_psnr=40, min_ssim=0.99)
+        self.assertFalse(strict["passed"])
+        self.assertNotIn("crop_alignment", strict)
+        self.assertIsNone(strict["final_srgb"])
+        self.assertTrue(any("final_srgb shape (120, 180, 3) != (126, 200, 3)" in e for e in strict["errors"]))
+        rc, _ = _quiet(cmp.main, ["--py-dir", str(py), "--rust-dir", str(rs)])
+        self.assertEqual(rc, 1)
+
+        json_out, diff = self.tmp / "rep.json", self.tmp / "diff.png"
+        rc, text = _quiet(cmp.main, ["--py-dir", str(py), "--rust-dir", str(rs), "--align-crop",
+                                     "--json-out", str(json_out), "--diff-out", str(diff)])
+        self.assertEqual(rc, 0, text)
+        self.assertIn("Crop alignment: dy=3 dx=14 (python 120x180, rust 126x200 -> 120x180", text)
+        rep = json.loads(json_out.read_text(encoding="utf-8"))
+        al = rep["crop_alignment"]
+        self.assertEqual((al["dy"], al["dx"]), (3, 14))
+        self.assertEqual(al["py_shape"], [120, 180])
+        self.assertEqual(al["rust_shape"], [126, 200])
+        self.assertEqual(al["aligned_shape"], [120, 180])
+        self.assertEqual(al["cropped_side"], "rust")
+        self.assertEqual(al["reference"], "preview_srgb.png")
+        self.assertGreater(al["score_margin"], 0.0)
+        self.assertEqual(rep["errors"], [])
+        f = rep["final_srgb"]
+        self.assertTrue(f["psnr_db"] == "inf" or f["psnr_db"] >= 100.0)
+        self.assertEqual(f"{f['ssim']:.4f}", "1.0000")
+        self.assertEqual(f["mae"], 0.0)
+        self.assertEqual(set(rep["stages"]), {"preview_srgb", *CONTRACT_NPY})
+        for name, st in rep["stages"].items():
+            self.assertEqual(st["mae"], 0.0, name)
+            self.assertAlmostEqual(st["pearson_r"], 1.0, places=9)
+            self.assertEqual(st["shape"][:2], [120, 180], name)
+        self.assertTrue(rep["passed"])
+        with Image.open(diff) as im:
+            self.assertGreaterEqual(im.size[0], 3 * 180)
+
+    def test_python_side_larger_and_offset_search_properties(self) -> None:
+        # Mirror case: the Python frame is the larger one -> crop is applied to Python.
+        big, small = self.tmp / "py", self.tmp / "rust"
+        make_textured_dump(big, 70, 90, seed=4)
+        crop_dump(big, small, 5, 0, 64, 90)
+        rep = cmp.compare_dirs(big, small, align_crop=True)
+        self.assertEqual((rep["crop_alignment"]["dy"], rep["crop_alignment"]["dx"]), (5, 0))
+        self.assertEqual(rep["crop_alignment"]["cropped_side"], "python")
+        self.assertEqual(rep["final_srgb"]["mae"], 0.0)
+
+        # Offset search is gain/offset invariant (NCC) and exact on every offset.
+        rng = np.random.default_rng(1)
+        import cv2
+        img = cv2.GaussianBlur(rng.uniform(0, 1, (80, 100)).astype(np.float32), (0, 0), 1.5)
+        for dy, dx in ((0, 0), (7, 0), (0, 19), (12, 9)):
+            sub = img[dy:dy + 60, dx:dx + 80] * 0.7 + 0.1
+            off = cmp.find_crop_offset(sub, img)
+            self.assertEqual((off["dy"], off["dx"], off["larger"]), (dy, dx, "b"))
+        self.assertEqual(cmp.find_crop_offset(img, img)["method"], "identity")
+        with self.assertRaises(cmp.AlignmentError):  # neither frame contains the other
+            cmp.find_crop_offset(np.zeros((60, 90)), np.zeros((64, 80)))
+
+        # Equal shapes: alignment is the identity and metrics match strict mode.
+        same = self.tmp / "same"
+        shutil.copytree(big, same)
+        rep = cmp.compare_dirs(big, same, align_crop=True)
+        self.assertEqual(rep["crop_alignment"]["cropped_side"], None)
+        self.assertTrue(rep["passed"])
+
+    def test_rejects_size_difference_beyond_margin(self) -> None:
+        rs, py = self.tmp / "rust", self.tmp / "py"
+        make_textured_dump(rs, 120, 260, seed=2)
+        crop_dump(rs, py, 0, 70, 120, 180)  # 80 px wider: beyond the 64 px RAW border margin
+        rep = cmp.compare_dirs(py, rs, min_psnr=40, align_crop=True)
+        self.assertFalse(rep["passed"])
+        self.assertIsNone(rep["crop_alignment"])
+        self.assertIsNone(rep["final_srgb"])
+        self.assertTrue(any(e.startswith("align-crop:") and "exceeds the 64 px" in e for e in rep["errors"]))
+        rc, text = _quiet(cmp.main, ["--py-dir", str(py), "--rust-dir", str(rs), "--align-crop"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Crop alignment: FAILED", text)
+        # A larger margin accepts it.
+        rep = cmp.compare_dirs(py, rs, align_crop=True, align_max_margin=96)
+        self.assertEqual((rep["crop_alignment"]["dy"], rep["crop_alignment"]["dx"]), (0, 70))
+        self.assertTrue(rep["passed"])
+
+    def test_batch_mode_align_crop_per_sample_offsets(self) -> None:
+        self._olympus_pair(self.tmp, "PB240615", 3, 14, seed=1)
+        self._olympus_pair(self.tmp, "PB240634", 6, 0, seed=2)
+        json_out = self.tmp / "batch.json"
+        rc, text = _quiet(cmp.main, ["--batch", "--align-crop", "--py-dir", str(self.tmp / "py"),
+                                     "--rust-dir", str(self.tmp / "rust"), "--json-out", str(json_out),
+                                     "--diff-out", str(self.tmp / "diffs")])
+        self.assertEqual(rc, 0, text)
+        self.assertIn("| crop dy,dx |", text)
+        self.assertIn("| 3,14 |", text)
+        rep = json.loads(json_out.read_text(encoding="utf-8"))
+        self.assertTrue(rep["align_crop"])
+        self.assertEqual(rep["samples"]["PB240615"]["crop_alignment"]["dx"], 14)
+        self.assertEqual(rep["samples"]["PB240634"]["crop_alignment"]["dy"], 6)
+        self.assertEqual(rep["summary"]["min_psnr_db"], "inf")
+        self.assertTrue((self.tmp / "diffs" / "PB240634_parity_diff.png").exists())
+        rc, _ = _quiet(cmp.main, ["--batch", "--py-dir", str(self.tmp / "py"), "--rust-dir", str(self.tmp / "rust")])
+        self.assertEqual(rc, 1)  # strict batch still fails on the border mismatch
+
+
+# --------------------------------------------------------------------------------------
+# Gate 4 benchmark harness (scripts/bench_phase4.py)
+# --------------------------------------------------------------------------------------
+PY_TIMINGS = {"load": 1.6, "depth": 0.8, "backscatter": 3.2, "illuminant": 2.0, "attenuation_fit": 3.4,
+              "recover_and_post": 5.0, "total": 16.0}
+
+
+def _rust_timings(scale: float) -> dict:
+    return {k: v * scale for k, v in PY_TIMINGS.items()}
+
+
+def make_qa_summary(frames: int, de: float, magenta: float, hue: float, flag: str = "pass",
+                    orig_frames: int | None = None) -> dict:
+    def st(v):
+        return {"mean": v, "std": v / 10, "p95": v * 2, "max": v * 3}
+
+    track = {"delta_e76": st(de), "luma_jitter": {"mean": de / 4, "p95": de / 2, "max": de},
+             "L_pumping_std": de / 5, "blue_hue_circular_std_deg": 3.5, "dark_magenta_fraction": st(magenta),
+             "blue_hue_deg": st(hue), "blue_sat_mean": st(0.4), "zero_clip_fraction": st(0.001),
+             "highlight_clip_fraction": st(0.002)}
+    orig = {**track, "delta_e76": st(1.0), "blue_hue_deg": st(200.0)}
+    n_o = frames if orig_frames is None else orig_frames
+    return {"original": {"frame_count": n_o}, "restored": {"frame_count": frames},
+            "metrics": {"original": orig, "restored": track}, "flicker_ratio": de / 1.0,
+            "flags": {"overall": flag}}
+
+
+class BenchPhase4Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="bench4_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_image_report_multi_provider_with_fake_aqua_rs(self) -> None:
+        golden_root = self.tmp / "golden"
+        srcs = {}
+        for i, name in enumerate(("P5152803", "PB240615")):
+            src = self.tmp / "rawler" / name  # what the Rust decoder "sees" (with border)
+            make_textured_dump(src, 126, 200, seed=10 + i)
+            crop_dump(src, golden_root / name, 3, 14, 120, 180, timings=PY_TIMINGS)
+            srcs[name] = src
+        scale = {"cpu": 0.5, "directml": 0.25}
+        calls = []
+
+        def fake_runner(cmd):
+            calls.append(cmd)
+            self.assertEqual(cmd[:2], ["fake-aqua-rs", "image"])
+            stem, provider = Path(cmd[2]).stem, cmd[cmd.index("--provider") + 1]
+            dump = Path(cmd[cmd.index("--dump-stages") + 1])
+            shutil.rmtree(dump, ignore_errors=True)
+            shutil.copytree(srcs[stem], dump)
+            meta = json.loads((dump / "meta.json").read_text(encoding="utf-8"))
+            meta["timings_sec"] = _rust_timings(scale[provider])
+            (dump / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            return __import__("subprocess").CompletedProcess(cmd, 0, "", "")
+
+        out = self.tmp / "gate4"
+        argv = ["image", "--aqua-rs", "fake-aqua-rs", "--mock-depth", "--providers", "cpu", "directml",
+                "--inputs", "P5152803.ORF", "Test/PB240615.ORF", "--golden-dir", str(golden_root),
+                "--out-dir", str(out), "--threads", "4"]
+        rc, text = _quiet(bench.main, argv, runner=fake_runner)
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(len(calls), 4)
+        self.assertIn("--mock-depth", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--threads") + 1], "4")
+        self.assertIn("| stage | Python GPU s | Rust CPU s | Rust DirectML s | speedup Rust CPU | "
+                      "speedup Rust DirectML |", text)
+        self.assertIn("| total | 16.000 | 8.000 | 4.000 | 2.00x | 4.00x |", text)
+        self.assertIn("| P5152803 | Rust DirectML | 3,14 | inf | 1.0000 | 0.000 | 0 |", text)
+        self.assertIn("IMAGE BENCH RESULT: PASS", text)
+
+        rep = json.loads((out / "gate4_image_report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep["providers"], ["cpu", "directml"])
+        self.assertEqual(rep["samples"], ["P5152803", "PB240615"])
+        self.assertAlmostEqual(rep["mean_timing"]["backscatter"]["speedup_directml"], 4.0)
+        self.assertAlmostEqual(rep["timing"]["PB240615"]["load"]["cpu"], 0.8)
+        q = rep["quality"]["PB240615"]["cpu"]
+        self.assertEqual((q["crop_alignment"]["dy"], q["crop_alignment"]["dx"]), (3, 14))
+        self.assertEqual(q["ssim"], 1.0)
+        self.assertTrue(rep["passed"])
+        self.assertTrue((out / "gate4_image_report.md").exists())
+        self.assertTrue((out / "parity_directml.json").exists())
+        self.assertTrue((out / "diffs_cpu" / "P5152803_parity_diff.png").exists())
+
+        # Report-only rerun reuses the dumps; dry-run prints the injectable command prefix.
+        rc, text = _quiet(bench.main, argv + ["--skip-run"], runner=fake_runner)
+        self.assertEqual((rc, len(calls)), (0, 4))
+        rc, text = _quiet(bench.main, ["image", "--dry-run", "--aqua-rs", "python", "fake_rs.py", "--providers", "cpu",
+                                       "--inputs", "X.ORF", "--golden-dir", str(self.tmp / "none"),
+                                       "--out-dir", str(self.tmp / "dry")], runner=fake_runner)
+        self.assertEqual((rc, len(calls)), (0, 4))
+        self.assertIn("DRY-RUN: python fake_rs.py image X.ORF -o", text)
+        self.assertIn("--model", text)
+
+    def test_image_report_builder_marks_missing_and_failures(self) -> None:
+        parity = {"cpu": {"samples": {"A": {"final_srgb": {"psnr_db": 31.0, "ssim": 0.95, "mae": 2.0,
+                                                            "max_abs_err": 40},
+                                            "crop_alignment": None, "errors": ["align-crop: boom"],
+                                            "passed": False,
+                                            "timings": {"total": {"py_sec": 10.0, "rust_sec": 2.0}}}}},
+                  "directml": {"samples": {}}}
+        rep = bench.build_image_report(parity)
+        self.assertFalse(rep["passed"])
+        ok = {"cpu": {"samples": {"A": {**parity["cpu"]["samples"]["A"], "errors": [], "passed": True}}}}
+        self.assertTrue(bench.build_image_report(ok)["passed"])
+        crashed = bench.build_image_report(ok, {"cpu": {"A": {"returncode": 3, "error_tail": ["DML init failed"],
+                                                              "wall_sec": 0.1}}})
+        self.assertFalse(crashed["passed"])
+        self.assertIn("aqua-rs exited 3: DML init failed", crashed["quality"]["A"]["cpu"]["errors"][0])
+        self.assertIsNone(rep["quality"]["A"]["directml"])
+        self.assertAlmostEqual(rep["timing"]["A"]["total"]["speedup_cpu"], 5.0)
+        md = bench.format_image_markdown(rep)
+        self.assertIn("| A | Rust DirectML | - | - | - | - | - | - | - | MISSING |", md)
+        self.assertIn("| A | Rust CPU | - | 31.00 | 0.9500 | 2.000 | 40 |", md)
+        self.assertIn("ERROR [cpu] align-crop: boom", md)
+        self.assertIn("IMAGE BENCH RESULT: FAIL", md)
+
+    def test_video_report_python_vs_rust_with_fake_runner(self) -> None:
+        py_root = self.tmp / "gate2_results_v2"
+        for stem, de in (("shark_0826_10s", 1.6), ("shark_0828_10s", 1.4)):
+            (py_root / stem).mkdir(parents=True)
+            (py_root / stem / "video_qa_summary.json").write_text(
+                json.dumps(make_qa_summary(320, de, 0.004, 205.0, "warn")), encoding="utf-8")
+        clips = [str(self.tmp / "clips" / "shark_0826_10s.mp4"), str(self.tmp / "clips" / "shark_0828_10s.mp4")]
+        calls = []
+
+        def fake_runner(cmd):
+            calls.append(cmd)
+            if cmd[1] == "video":
+                Path(cmd[cmd.index("-o") + 1]).write_bytes(b"\x00")
+                return __import__("subprocess").CompletedProcess(cmd, 0, '{"frames": 320, "fps": 99.0}\n', "")
+            self.assertTrue(cmd[1].endswith("video_qa.py"))
+            self.assertEqual(cmd[2], "report")
+            out = Path(cmd[cmd.index("--output-dir") + 1])
+            frames = 320 if "0826" in out.name else 318  # second clip drops two frames
+            (out / "video_qa_summary.json").write_text(
+                json.dumps(make_qa_summary(frames, 1.2, 0.002, 210.0, "pass", orig_frames=320)), encoding="utf-8")
+            return __import__("subprocess").CompletedProcess(cmd, 0, "", "")
+
+        out = self.tmp / "gate4"
+        rc, text = _quiet(bench.main, ["video", "--aqua-rs", "fake-aqua-rs", "--provider", "cpu", "--clips", *clips,
+                                       "--python-results", str(py_root), "--out-dir", str(out),
+                                       "--python-fps", "shark_0828_10s=0.80"], runner=fake_runner)
+        self.assertEqual(rc, 1, text)  # frame-count mismatch on the second clip fails the gate
+        self.assertEqual([c[1] for c in calls].count("video"), 2)
+        self.assertIn("--provider", calls[0])
+        self.assertIn("# Gate 4 video benchmark: Python v2 vs Rust CPU", text)
+        self.assertIn("| shark_0826_10s | Python v2 | 320 | yes | 381.0 | 0.84 | - | 1.600 | 3.200 | 0.400 | 0.320 |"
+                      " 0.0040 | 205.0 | 3.50 | 0.400 |", text)
+        self.assertIn("| shark_0828_10s | Rust CPU | 318 | NO |", text)
+        self.assertIn("VIDEO BENCH RESULT: FAIL", text)
+
+        rep = json.loads((out / "gate4_video_report_cpu.json").read_text(encoding="utf-8"))
+        r1 = rep["clips"]["shark_0826_10s"]["rust"]
+        self.assertTrue(r1["frame_count_match"])
+        self.assertAlmostEqual(r1["fps"], 320 / r1["seconds"])
+        self.assertAlmostEqual(r1["speedup_vs_python"], r1["fps"] / 0.84)
+        self.assertEqual(r1["dark_magenta_fraction"], 0.002)
+        self.assertEqual(r1["flag"], "pass")
+        self.assertEqual(rep["clips"]["shark_0828_10s"]["python"]["fps"], 0.80)
+        self.assertAlmostEqual(rep["clips"]["shark_0828_10s"]["python"]["seconds"], 400.0)
+        self.assertEqual(rep["clips"]["shark_0826_10s"]["original"]["blue_hue_mean_deg"], 200.0)
+        run = json.loads((out / "video_cpu" / "shark_0826_10s" / "rust_run.json").read_text(encoding="utf-8"))
+        self.assertEqual(run["reported"], {"frames": 320, "fps": 99.0})
+
+        # --skip-run --skip-qa rebuilds the report from saved artifacts without any command.
+        rc, _ = _quiet(bench.main, ["video", "--provider", "cpu", "--clips", *clips, "--python-results", str(py_root),
+                                    "--out-dir", str(out), "--skip-run", "--skip-qa"], runner=fake_runner)
+        self.assertEqual(len(calls), 4)
+
+    def test_video_report_builder_speed_math(self) -> None:
+        rep = bench.build_video_report({
+            "clip": {"python_summary": make_qa_summary(300, 2.0, 0.01, 200.0),
+                     "rust_summary": make_qa_summary(300, 1.0, 0.005, 205.0),
+                     "rust_wall_sec": 30.0, "python_fps": 0.75},
+            "no_rust": {"python_summary": make_qa_summary(100, 2.0, 0.01, 200.0), "python_fps": None},
+        }, "directml")
+        rs = rep["clips"]["clip"]["rust"]
+        self.assertAlmostEqual(rs["fps"], 10.0)
+        self.assertAlmostEqual(rs["speedup_vs_python"], 10.0 / 0.75)
+        self.assertAlmostEqual(rep["clips"]["clip"]["python"]["seconds"], 400.0)
+        self.assertIsNone(rep["clips"]["no_rust"]["rust"])
+        self.assertIsNone(rep["clips"]["no_rust"]["python"]["seconds"])
+        self.assertFalse(rep["passed"])
+        md = bench.format_video_markdown(rep)
+        self.assertIn("Python v2 vs Rust DirectML", md)
+        self.assertIn("| clip | Rust DirectML | 300 | yes | 30.0 | 10.00 | 13.3x |", md)
+        self.assertEqual(bench.python_fps_from_summary({"processing": {"fps": 0.9}}), 0.9)
+        self.assertIsNone(bench.python_fps_from_summary({}))
 
 
 if __name__ == "__main__":
