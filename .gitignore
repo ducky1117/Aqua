@@ -8,6 +8,9 @@ dist/
 outputs/
 models/
 rust_aqua/target/
+aqua_desktop/src-tauri/target/
+aqua_desktop/node_modules/
+aqua_desktop/dist/
 tests/parity/golden/
 Test/
 *.mp4
