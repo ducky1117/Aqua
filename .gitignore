@@ -24,3 +24,6 @@ Test/
 *.png
 *.onnx
 !.gitkeep
+!samples/
+!samples/*.jpg
+!samples/*.mp4

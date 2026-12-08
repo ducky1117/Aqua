@@ -41,6 +41,7 @@
 Aqua/
 ├── rust_aqua/          # Rust Sea-Thru 물리 복원 엔진 라이브러리 & aqua-rs CLI
 ├── aqua_desktop/       # Tauri v2 데스크톱 앱 (Rust 백엔드 + 무빌드 HTML/CSS/JS UI + Windows 패키징)
+├── samples/            # 메타데이터·개인정보가 제거된 테스트용 수중 사진(3장)·영상(1개)
 └── .github/workflows/  # Windows CI 테스트 및 GitHub Releases 자동 빌드/배포
 ```
 
