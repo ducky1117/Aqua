@@ -4,7 +4,7 @@
 
 - **공개 저장소:** https://github.com/ducky1117/Aqua
 - **발표 자료 (PPTX, 13슬라이드):** [docs/Aqua_SeaThru_Studio_Presentation.pptx](docs/Aqua_SeaThru_Studio_Presentation.pptx)
-- **즉시 테스트용 샘플 (개인정보·메타데이터 제거 완료):** [samples/](samples/) ([안내 문서](samples/README.md))
+- **즉시 테스트용 샘플:** [samples/](samples/) ([안내 문서](samples/README.md))
 
 ---
 
@@ -92,7 +92,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File aqua_desktop\scripts\package
 # DirectML GPU 지원 릴리스 빌드
 cargo build --release --manifest-path rust_aqua/Cargo.toml --features directml
 
-# 샘플 사진 복원 테스트 (개인정보 제거 완료 샘플)
+# 샘플 사진 복원 테스트
 rust_aqua\target\release\aqua-rs.exe image samples\reef_feather_star.jpg -o outputs\reef_restored.jpg `
   --model models\depth_anything_v2_small.onnx --provider directml
 
@@ -112,56 +112,16 @@ python -m unittest tests/test_desktop_frontend.py -v
 
 ---
 
-## 4. 핵심 프롬프트 및 LLM·스킬 활용 전략
-
-본 프로젝트는 **코디네이터(설계·통합·정량 게이트)**와 **병렬 워커(Codex: Rust 코어/백엔드, Claude: 프론트엔드/QA/패키징)**를 조합한 멀티-에이전트 워크플로로 개발했습니다.
-
-### 단계별 핵심 프롬프트 요약
-
-| 단계 | 핵심 프롬프트 의도 | 적용 스킬 · 도구 | 산출물 |
-|---|---|---|---|
-| **1. 물리 복원 고도화** | *"수중 RAW 4종에서 오픈워터 보라색 변색과 암반 적갈색 왜곡을 물리 모델(산란광 캡·WB 순서·원거리 보호)로 개선하고 정량 비교해줘"* | `superpowers` (`brainstorming`, `writing-plans`) | Sea-Thru v3 물리 모델 확정 |
-| **2. Rust 엔진 & 병렬화** | *"Python 의존성 없는 독립 Rust 엔진으로 이식하고 Rayon 결정론적 LM 병렬화, DirectML GPU 가속, FFmpeg 영상 모드를 구현해줘"* | `orchestration`, `orca-cli` (Worktree 병렬 개발) | `rust_aqua` (사진 1.7×, 영상 2.9× 가속) |
-| **3. 데스크톱 GUI & 배포** | *"3-Tab 다크 스튜디오 Tauri v2 데스크톱 GUI를 설계하고 Windows NSIS/MSI/Portable 패키징 및 GitHub Releases 자동화를 반영해줘"* | `orchestration`, Contract-First IPC 테스트 | `aqua_desktop`, `.github/workflows/` |
-| **4. 실사용 디버깅 & UX** | *"팔라우 GoPro 영상 실행 스크린샷의 검은 플레이어·FFmpeg 오표시·진행률 잘림 문제를 원인 규명 후 해결하고, 사진 닫기 기능을 추가해줘"* | `superpowers` (`systematic-debugging`, `verification-before-completion`) | CSP·HEVC 자동 프록시·타임라인 동기화·`close_photo` |
-| **5. 자동 캡처 & 공개 정리** | *"최신 `aqua-studio.exe` 3개 탭을 직접 실행·캡처해 발표 자료(PPTX)를 작성하고, 테스트 샘플과 스크린샷의 개인정보를 완전히 제거해줘"* | `agent-desktop` MCP, `python-pptx`, PowerPoint COM | 13슬라이드 PPTX, 무메타 `samples/` |
-
----
-
-## 5. 주요 문제 해결 (디버깅) 과정 요약
-
-| 발견된 문제 | 근본 원인 | 해결 조치 및 검증 결과 |
-|---|---|---|
-| **오픈워터 보라색 변색 & 암반 적갈색 왜곡** | 산란광 과다 차감으로 Green 채널 0 클리핑 + WB 이전 원경 블렌딩 | 크로마 안전 차감(`88%` 캡), 피사체 전용 WB 후 오픈워터 블렌딩, 양수-Cr 원거리 억제 적용 |
-| **복원 영상 +16프레임(+0.55초) 싱크 밀림** | GoPro MP4의 0이 아닌 시작 PTS를 FFmpeg 디코더가 앞 프레임 복제로 채움 | `-fps_mode passthrough` + `-shortest` 오디오 복사 적용 → **`320 / 320` 프레임 100% 일치** |
-| **수면 햇빛 구간 청색 색조 출렁임** | 8-bit 영상 피팅에서 $\beta_B > \beta_G$ 물리 역전 발생 | 전 픽셀 유효 감쇠 순서($\beta_R \ge \beta_G \ge \beta_B$) 강제 + 톤 EMA → **청색 Hue std `6.37° → 1.49°`** |
-| **비교 플레이어 검은 화면 & `FFmpeg 미설치` 오표시** | Windows WebView2 자산 출처(`http://asset.localhost`) CSP 누락 + 백엔드 키(`ffmpeg_found`) 불일치 | [tauri.conf.json](aqua_desktop/src-tauri/tauri.conf.json) CSP 허용, 키 매핑 보정, 진행률 2×2 레이아웃 개편 (`ea23ca0`) |
-| **GoPro 원본만 검고 `0:12 / 0:54` 타임라인 불일치** | GoPro 원본이 **HEVC + AAC(54초)**라 WebView2가 오디오만 열어 `videoWidth = 0`인 채 마스터로 잡힘 | `prepare_video_preview` 구현(`-hwaccel auto` H.264 프록시 2.1초 자동 캐시) + `videoWidth > 0` 검사 및 복원 클립 기준(`0:10`) 동기화 (`8beee1b`) |
-| **병렬 머지 IPC 충돌 & 사진 메모리 누적** | 프론트 중복 alias 키 전송으로 `serde` 거부 + 사진 닫기 기능 부재 | IPC 구조체·요청 정합화(`2352ce3`) + `close_photo` (`PhotoCache` 즉시 해제) 및 `Ctrl+W`/필름스트립 `×` 추가 (`0cd50bc`) |
-
----
-
-## 6. 프로젝트 구성
+## 4. 프로젝트 구성
 
 ```text
 Aqua/
 ├── rust_aqua/          # Rust Sea-Thru 물리 복원 엔진 라이브러리 & aqua-rs CLI
 ├── aqua_desktop/       # Tauri v2 데스크톱 앱 (Rust 백엔드 + 무빌드 HTML/CSS/JS UI + Windows 패키징)
 ├── docs/               # 발표 자료 (Aqua_SeaThru_Studio_Presentation.pptx) 및 실행 화면 캡처
-├── samples/            # 개인정보·메타데이터 제거 완료 테스트용 수중 사진(3장) · 영상(1개)
+├── samples/            # 테스트용 수중 사진(3장) · 영상(1개)
 ├── tests/              # 프론트엔드·IPC·패키징 계약 테스트 (test_desktop_frontend.py)
 └── .github/workflows/  # Windows CI 테스트(ci.yml) 및 GitHub Releases 자동 배포(release.yml)
 ```
 
 세부 기술 문서는 [aqua_desktop/README.md](aqua_desktop/README.md)와 [rust_aqua/README.md](rust_aqua/README.md)를 참고하세요.
-
----
-
-## 7. 릴리스 배포 (GitHub Actions)
-
-`v*` 형식의 태그를 푸시하면 [.github/workflows/release.yml](.github/workflows/release.yml)이 Windows 러너에서 테스트·빌드·패키징을 자동 수행하고 [GitHub Releases](https://github.com/ducky1117/Aqua/releases)에 NSIS `.exe`, `.msi`, Portable `.zip`, `SHA256SUMS.txt`를 게시합니다.
-
-```powershell
-git tag v0.2.0
-git push origin v0.2.0
-```
