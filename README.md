@@ -25,7 +25,7 @@
 
 수중 촬영물은 수심과 피사체 거리에 따라 적색(Red) 파장이 지수적으로 감쇠하고, 카메라와 피사체 사이의 부유물이 푸른 산란광(Backscatter)을 덧씌웁니다. 단순 화이트밸런스나 LUT 필터는 **거리(Depth)를 고려하지 못해** 근경은 과도하게 붉어지고 원경 바다는 보라색 노이즈로 무너집니다.
 
-**Aqua — Sea-Thru Studio**는 단안 깊이 추정(`Depth Anything V2`)과 Sea-Thru(CVPR 2019) 물리 방정식을 **네이티브 Rust 엔진(`rust_aqua`)**과 **Tauri v2 Windows 데스크톱 앱(`aqua_desktop`)**으로 구현해, 일반 다이버와 개발자가 별도의 Python/CUDA 환경 없이 즉시 고품질 수중 사진·영상을 복원할 수 있도록 제작했습니다.
+**Aqua — Sea-Thru Studio**는 [Akkaynak & Treibitz (CVPR 2019)의 Sea-Thru 논문](https://openaccess.thecvf.com/content_CVPR_2019/papers/Akkaynak_Sea-Thru_A_Method_for_Removing_Water_From_Underwater_Images_CVPR_2019_paper.pdf)의 물리 영상 형성 모델을 참고하고 단안 깊이 추정(`Depth Anything V2`)을 결합하여 **네이티브 Rust 엔진(`rust_aqua`)**과 **Tauri v2 Windows 데스크톱 앱(`aqua_desktop`)**으로 구현한 프로젝트입니다. 일반 다이버와 개발자가 별도의 Python/CUDA 환경 없이 즉시 고품질 수중 사진·영상을 복원할 수 있도록 제작했습니다.
 
 ---
 
@@ -125,3 +125,10 @@ Aqua/
 ```
 
 세부 기술 문서는 [aqua_desktop/README.md](aqua_desktop/README.md)와 [rust_aqua/README.md](rust_aqua/README.md)를 참고하세요.
+
+---
+
+## 참고 문헌 (Reference)
+
+- Derya Akkaynak, Tali Treibitz, **"Sea-Thru: A Method for Removing Water From Underwater Images,"** *Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)*, 2019.  
+  PDF: https://openaccess.thecvf.com/content_CVPR_2019/papers/Akkaynak_Sea-Thru_A_Method_for_Removing_Water_From_Underwater_Images_CVPR_2019_paper.pdf
