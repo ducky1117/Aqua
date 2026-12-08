@@ -163,9 +163,24 @@ fn video_args(mut req: VideoJobRequest) -> Result<VideoArgs> {
             "temporal values must be in (0,1]"
         );
     }
+    const ALLOWED_PRESETS: &[&str] = &[
+        "ultrafast",
+        "superfast",
+        "veryfast",
+        "faster",
+        "fast",
+        "medium",
+        "slow",
+        "slower",
+        "veryslow",
+    ];
     ensure!(
         req.crf <= 51 && req.threads != Some(0),
         "invalid encoder/thread settings"
+    );
+    ensure!(
+        ALLOWED_PRESETS.contains(&req.preset.as_str()),
+        "unsupported x264 preset"
     );
     ensure!(
         !req.input_path.is_empty() && !req.output_path.is_empty(),
@@ -362,6 +377,15 @@ mod tests {
         assert!(
             video_args(VideoJobRequest {
                 keyframe_interval: 0,
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            video_args(VideoJobRequest {
+                preset: "-invalid-flag".into(),
+                input_path: "a.mp4".into(),
+                output_path: "b.mp4".into(),
                 ..Default::default()
             })
             .is_err()

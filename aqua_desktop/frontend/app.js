@@ -540,10 +540,17 @@
     body.innerHTML = "";
     for (let i = 0; i < Math.max(bs.length, at.length, 3); i++) {
       const b = bs[i] || {}, a = at[i] || {};
-      const ch = pick(b, "channel") || names[i] || String(i);
+      const ch = String(pick(b, "channel") || names[i] || String(i));
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td class="ch-${ch}">${ch}</td><td>${fmt(pick(b, "B_inf", "b_inf"), 4)}</td>` +
-        `<td>${fmt(pick(b, "beta_B", "beta_b"), 3)}</td><td>${fmt(pick(a, "rmse", "atten_rmse"), 4)}</td>`;
+      const tdCh = document.createElement("td");
+      if (names.includes(ch)) tdCh.className = `ch-${ch}`;
+      tdCh.textContent = ch;
+      tr.appendChild(tdCh);
+      for (const val of [fmt(pick(b, "B_inf", "b_inf"), 4), fmt(pick(b, "beta_B", "beta_b"), 3), fmt(pick(a, "rmse", "atten_rmse"), 4)]) {
+        const td = document.createElement("td");
+        td.textContent = val;
+        tr.appendChild(td);
+      }
       body.appendChild(tr);
     }
   }
