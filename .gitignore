@@ -27,3 +27,6 @@ Test/
 !samples/
 !samples/*.jpg
 !samples/*.mp4
+!docs/
+!docs/images/
+!docs/images/*.png
